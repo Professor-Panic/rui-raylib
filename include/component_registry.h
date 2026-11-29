@@ -1366,6 +1366,7 @@ inline void RegisterBuiltinComponents(UIComponentRegistry& registry) {
         d.properties.push_back(MakeUIProperty<UIInput<float>,float>("max",&UIInput<float>::max,1.0f));
         d.properties.push_back(MakeUIProperty<UIInput<float>,float>("step",&UIInput<float>::step,0.1f));
         d.properties.push_back(MakeUIProperty<UIInput<float>,bool>("disabled",&UIInput<float>::disabled,false));
+        d.properties.push_back(MakeUIProperty<UIInput<float>,bool>("expressions",&UIInput<float>::expressions,true));
         d.events.push_back({"change","onChange","UIXEvent","Emitted when the value changes."});
         d.events.push_back({"submit","onSubmit","UIXEvent","Emitted when editing is committed."});
         legacy(std::move(d));
@@ -1380,6 +1381,7 @@ inline void RegisterBuiltinComponents(UIComponentRegistry& registry) {
         d.properties.push_back(MakeUIProperty<UIInput<int>,int>("max",&UIInput<int>::max,100));
         d.properties.push_back(MakeUIProperty<UIInput<int>,int>("step",&UIInput<int>::step,1));
         d.properties.push_back(MakeUIProperty<UIInput<int>,bool>("disabled",&UIInput<int>::disabled,false));
+        d.properties.push_back(MakeUIProperty<UIInput<int>,bool>("expressions",&UIInput<int>::expressions,true));
         d.events.push_back({"change","onChange","UIXEvent","Emitted when the value changes."});
         d.events.push_back({"submit","onSubmit","UIXEvent","Emitted when editing is committed."});
         legacy(std::move(d));

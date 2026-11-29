@@ -2612,8 +2612,7 @@ void ApplyCommon(
         }
     }
 
-    // onKey="F2: startEdit(gc.eid); Ctrl+S: save()" runs only while this
-    // widget has focus. rui::Context::Update polls widget.rect.on_key for the
+   // widget has focus. rui::Context::Update polls widget.rect.on_key for the
     // focused widget once per frame.
     {
         const std::string key_source = RawAttribute(node,"onKey");

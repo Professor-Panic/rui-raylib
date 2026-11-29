@@ -2567,8 +2567,15 @@ struct UIInput : UIStyleFluent<UIInput<T>> {
     // a double click while retaining normal single-click drag behavior.
     bool submitted = false;
     std::size_t max_characters = 64;
+    // Numeric text entry accepts arithmetic expressions (e.g. "10*8",
+    // "(2+3)^2", "20*0.5") that are evaluated when the edit is committed.
+    // Applies to int and float inputs; ints truncate the result toward zero.
+    bool expressions = true;
     int caret_frame_counter = 0;
     std::string edit_buffer;
+    // True once edit_buffer holds the live text of the current edit session.
+    // Distinguishes "not seeded yet" from "user emptied it".
+    bool edit_buffer_active = false;
     bool drag_text_editing = false;
     // Drag-mode text editing starts with the complete numeric token selected.
     // The first typed character replaces the old value, matching native numeric
@@ -2666,6 +2673,7 @@ struct UIInput : UIStyleFluent<UIInput<T>> {
     }
     UIInput<T>& SliderClickToSet(bool value = true) { slider_click_to_set = value; return *this; }
     UIInput<T>& MaxCharacters(std::size_t value) { max_characters = value; return *this; }
+    UIInput<T>& Expressions(bool enabled = true) { expressions = enabled; return *this; }
     UIInput<T>& ComponentLabels(std::array<std::string,4> labels) {
         component_labels = std::move(labels);
         return *this;
@@ -5533,12 +5541,159 @@ inline bool UIInputPasteText(UIInput<T>& input, std::string& buffer) {
 
     return !text.empty();
 }
+//--------------------------------------------------------------------
+// Numeric input expressions
+//--------------------------------------------------------------------
+
+// Small recursive-descent evaluator used by int/float inputs.
+//   expr    := term (('+'|'-') term)*
+//   term    := unary (('*'|'/'|'%') unary)*
+//   unary   := ('+'|'-') unary | power
+//   power   := primary ('^' unary)?          (right associative, -2^2 == -4)
+//   primary := number | '(' expr ')'
+// Returns false on any syntax error, division/modulo by zero, or a
+// non-finite result; `result` is only written on success.
+inline bool UIEvaluateInputExpression(const std::string& text, double& result) {
+    struct Parser {
+        const std::string& s;
+        std::size_t i = 0;
+        int depth = 0;
+        bool ok = true;
+
+        explicit Parser(const std::string& source) : s(source) {}
+
+        void Skip() {
+            while(i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        }
+        bool Peek(char c) {
+            Skip();
+            return i < s.size() && s[i] == c;
+        }
+        double Expr() {
+            double v = Term();
+            while(ok) {
+                if(Peek('+')) { ++i; v += Term(); }
+                else if(Peek('-')) { ++i; v -= Term(); }
+                else break;
+            }
+            return v;
+        }
+        double Term() {
+            double v = Unary();
+            while(ok) {
+                if(Peek('*')) { ++i; v *= Unary(); }
+                else if(Peek('/')) {
+                    ++i;
+                    const double r = Unary();
+                    if(r == 0.0) { ok = false; return 0.0; }
+                    v /= r;
+                }
+                else if(Peek('%')) {
+                    ++i;
+                    const double r = Unary();
+                    if(r == 0.0) { ok = false; return 0.0; }
+                    v = std::fmod(v, r);
+                }
+                else break;
+            }
+            return v;
+        }
+        double Unary() {
+            if(++depth > 64) { ok = false; return 0.0; }
+            double v;
+            if(Peek('-')) { ++i; v = -Unary(); }
+            else if(Peek('+')) { ++i; v = Unary(); }
+            else v = Power();
+            --depth;
+            return v;
+        }
+        double Power() {
+            const double base = Primary();
+            if(ok && Peek('^')) {
+                ++i;
+                return std::pow(base, Unary());
+            }
+            return base;
+        }
+        double Primary() {
+            Skip();
+            if(i >= s.size()) { ok = false; return 0.0; }
+            if(s[i] == '(') {
+                ++i;
+                if(++depth > 64) { ok = false; return 0.0; }
+                const double v = Expr();
+                --depth;
+                if(!ok || !Peek(')')) { ok = false; return 0.0; }
+                ++i;
+                return v;
+            }
+            const std::size_t start = i;
+            bool digits = false, dot = false;
+            while(i < s.size()) {
+                const char c = s[i];
+                if(c >= '0' && c <= '9') { digits = true; ++i; }
+                else if(c == '.' && !dot) { dot = true; ++i; }
+                else break;
+            }
+            if(!digits) { ok = false; return 0.0; }   // rejects "." on its own
+            return std::strtod(s.substr(start, i - start).c_str(), nullptr);
+        }
+    };
+
+    Parser parser(text);
+    const double value = parser.Expr();
+    parser.Skip();
+    if(!parser.ok || parser.i != text.size() || !std::isfinite(value)) return false;
+    result = value;
+    return true;
+}
+
+// Decides whether a typed character may enter a numeric input's edit buffer.
+// `preview` is the buffer with any selected text already removed, and
+// `insertion_index` is where the character would land in it.
+template <typename T>
+inline bool UIInputScalarCharacterAllowed(
+    const UIInput<T>& input,
+    bool allow_decimal,
+    int character,
+    const std::string& preview,
+    std::size_t insertion_index
+) {
+    if(character >= '0' && character <= '9') return true;
+
+    if(input.expressions) {
+        // Validity of the whole expression is checked on commit.
+        switch(character) {
+            case '.': case '+': case '-': case '*': case '/':
+            case '%': case '^': case '(': case ')': case ' ':
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // Plain-number mode: a single leading '-', and one '.' for floats.
+    if(character == '-') {
+        return insertion_index == 0 && (preview.empty() || preview[0] != '-');
+    }
+    if(character == '.') {
+        return allow_decimal && preview.find('.') == std::string::npos;
+    }
+    return false;
+}
+
 template <typename T>
 inline bool CommitVectorInputTextEdit(UIInput<T>& input) {
     if(input.active_component < 0) return false;
 
     std::string& buffer = input.component_buffers[input.active_component];
-    if(buffer.empty() || buffer == "-" || buffer == ".") return false;
+
+    const bool blank = std::all_of(
+        buffer.begin(),buffer.end(),
+        [](unsigned char c){ return std::isspace(c) != 0; }
+    );
+    double evaluated = 0.0;   // an emptied component commits as zero
+    if(!blank && !UIEvaluateInputExpression(buffer,evaluated)) return false;
 
     float* value_component = GetVectorComponent(input.value,input.active_component);
     const float* minimum_component = GetVectorComponent(input.min,input.active_component);
@@ -5552,7 +5707,7 @@ inline bool CommitVectorInputTextEdit(UIInput<T>& input) {
 
     const float old_value = *value_component;
     try {
-        float next_value = std::stof(buffer);
+        float next_value = static_cast<float>(evaluated);
         if(step_component != nullptr && *step_component > 0.0f) {
             next_value =
                 *minimum_component +
@@ -6209,10 +6364,6 @@ inline void UpdateVectorInput(UIInput<T>& input) {
         int character = GetCharPressed();
 
         while(character > 0) {
-            const bool digit =
-                character >= '0' &&
-                character <= '9';
-
             std::string preview = buffer;
             if(UIInputHasTextSelection(input)) {
                 preview.erase(
@@ -6225,16 +6376,15 @@ inline void UpdateVectorInput(UIInput<T>& input) {
                 ? input.text_selection_start
                 : input.text_caret;
 
-            const bool minus =
-                character == '-' &&
-                preview.empty() &&
-                insertion_index == 0;
-
-            const bool decimal =
-                character == '.' &&
-                preview.find('.') == std::string::npos;
-
-            if(digit || minus || decimal) {
+            if(
+                UIInputScalarCharacterAllowed(
+                    input,true,character,preview,insertion_index
+                ) &&
+                (
+                    UIInputHasTextSelection(input) ||
+                    buffer.size() < input.max_characters
+                )
+            ) {
                 UIInputInsertTextCharacter(
                     input,buffer,static_cast<char>(character)
                 );
@@ -6317,25 +6467,36 @@ void UpdateInput(UIInput<Color>& input);
 #ifdef CSS_UI_INTERNAL_TEMPLATES
 template <typename T>
 inline bool CommitScalarInputTextEdit(UIInput<T>& input) {
-    if(
-        input.edit_buffer.empty() ||
-        input.edit_buffer == "-" ||
-        input.edit_buffer == "."
-    ) return false;
+    static_assert(
+        std::is_arithmetic_v<T>,
+        "CommitScalarInputTextEdit requires a numeric input"
+    );
 
-    const T old_value = input.value;
-    try {
-        if constexpr(std::is_same_v<T,int>) {
-            input.value = std::stoi(input.edit_buffer);
-        }
-        else if constexpr(std::is_floating_point_v<T>) {
-            input.value = static_cast<T>(std::stod(input.edit_buffer));
-        }
-        input.value = SnapInputValue(input,input.value);
-    }
-    catch(...) {
+    const bool blank = std::all_of(
+        input.edit_buffer.begin(),input.edit_buffer.end(),
+        [](unsigned char c){ return std::isspace(c) != 0; }
+    );
+
+    // An emptied field commits as zero (clamped to the input's range).
+    // Anything else that fails to parse leaves the value untouched.
+    double result = 0.0;
+    if(!blank && !UIEvaluateInputExpression(input.edit_buffer,result)) {
         return false;
     }
+
+    const T old_value = input.value;
+    T next{};
+    if constexpr(std::is_integral_v<T>) {
+        // Expressions can produce fractions (20*0.5, 7/2): truncate toward zero.
+        const double truncated = std::trunc(result);
+        const double low  = static_cast<double>(std::numeric_limits<T>::lowest());
+        const double high = static_cast<double>(std::numeric_limits<T>::max());
+        next = static_cast<T>(std::clamp(truncated,low,high));
+    }
+    else {
+        next = static_cast<T>(result);
+    }
+    input.value = SnapInputValue(input,next);
 
     const bool changed = input.value != old_value;
     input.changed = input.changed || changed;
@@ -6356,6 +6517,7 @@ inline void UpdateInput(UIInput<T>& input) {
     Vector2 mouse = GetUIMousePosition();
 
     input.hovered = CheckCollisionPointRec(mouse,rect);
+    if(!input.focused) input.edit_buffer_active = false;
 
     const bool supports_steps =input.input_type == InputType::Instant ||input.input_type == InputType::Slider ||input.input_type == InputType::Drag;
 
@@ -6470,6 +6632,7 @@ inline void UpdateInput(UIInput<T>& input) {
                 input.dragging = false;
                 input.focused = true;
                 input.edit_buffer = FormatInputValue(input.value);
+                input.edit_buffer_active = true;
                 UIInputSelectAllText(input,input.edit_buffer);
                 input.caret_frame_counter = 0;
             }
@@ -6484,10 +6647,19 @@ inline void UpdateInput(UIInput<T>& input) {
             value_hovered &&
             (input.input_type == InputType::Instant || input.drag_text_editing)
         ) {
-            if(!was_focused || input.edit_buffer.empty()) {
+            // Pointer focus is applied before UpdateInput runs, so focused is
+            // already true on the first click. Seed the buffer from an explicit
+            // flag, never from emptiness: an empty buffer can be the user's edit.
+            const bool seeding = !input.edit_buffer_active;
+            if(seeding) {
                 input.edit_buffer = FormatInputValue(input.value);
+                input.edit_buffer_active = true;
             }
-            if(!drag_double_click) {
+            if(seeding && !drag_double_click) {
+                // First click into the field selects everything.
+                UIInputSelectAllText(input,input.edit_buffer);
+            }
+            else if(!drag_double_click) {
                 Rectangle text_rect = value_rect;
                 text_rect.x += input.style.padding.left;
                 text_rect.y += input.style.padding.top;
@@ -6668,10 +6840,6 @@ inline void UpdateInput(UIInput<T>& input) {
         int character = GetCharPressed();
 
         while(character > 0) {
-            bool digit =
-                character >= '0' &&
-                character <= '9';
-
             std::string preview = input.edit_buffer;
             if(UIInputHasTextSelection(input)) {
                 preview.erase(
@@ -6683,28 +6851,20 @@ inline void UpdateInput(UIInput<T>& input) {
             const std::size_t insertion_index = UIInputHasTextSelection(input)
                 ? input.text_selection_start
                 : input.text_caret;
-            bool minus = character == '-' && preview.empty() && insertion_index == 0;
-
-            bool decimal =
-                character == '.' &&
-                preview.find('.') == std::string::npos;
 
             if(
-                UIInputHasTextSelection(input) ||
-                input.edit_buffer.size() < input.max_characters
+                UIInputScalarCharacterAllowed(
+                    input,std::is_floating_point_v<T>,
+                    character,preview,insertion_index
+                ) &&
+                (
+                    UIInputHasTextSelection(input) ||
+                    input.edit_buffer.size() < input.max_characters
+                )
             ) {
-                if(digit || minus) {
-                    UIInputInsertTextCharacter(
-                        input,input.edit_buffer,static_cast<char>(character)
-                    );
-                }
-                else if constexpr(
-                    std::is_floating_point_v<T>
-                ) {
-                    if(decimal) {
-                        UIInputInsertTextCharacter(input,input.edit_buffer,'.');
-                    }
-                }
+                UIInputInsertTextCharacter(
+                    input,input.edit_buffer,static_cast<char>(character)
+                );
             }
 
             character = GetCharPressed();
@@ -8499,10 +8659,15 @@ inline void DrawVectorInput(
 
         std::string value_text;
 
+        // While text-editing, always show the buffer, even when it is empty;
+        // falling back to the live value made a cleared field look unchanged.
         if(
             input.focused &&
             input.active_component == index &&
-            !input.component_buffers[index].empty()
+            (
+                input.input_type == InputType::Instant ||
+                input.drag_text_editing
+            )
         ) {
             value_text =
                 input.component_buffers[index];

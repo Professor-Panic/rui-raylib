@@ -128,6 +128,7 @@ void PreserveUIElementState(
                 next.drag_accumulator = previous.drag_accumulator;
                 next.pressed_inside = previous.pressed_inside;
                 next.edit_buffer = previous.edit_buffer;
+                next.edit_buffer_active = previous.edit_buffer_active;
                 next.component_buffers = previous.component_buffers;
                 next.active_component = previous.active_component;
                 next.caret_frame_counter = previous.caret_frame_counter;

@@ -325,6 +325,7 @@ void DrawStyledTextContent(
     };
     Font font = ResolveUIFont(style.font);
     Vector2 text_size = MeasureTextCached(font,text.c_str(),style.font_size,1.0f);
+    if(text.empty()) text_size.y = MeasureTextCached(font," ",style.font_size,1.0f).y;
     DrawUIText(
         font,
         text.c_str(),
@@ -1179,6 +1180,15 @@ void DrawInput(
         draw_style.font_size,
         1.0f
     );
+
+    // An empty string measures with a smaller height than any real line, which
+    // pushed the text and the blinking caret lower than they appear once there is
+    // text. Use a reference line height so empty and non-empty inputs line up.
+    if(value_text.empty()) {
+        text_size.y = MeasureTextCached(
+            font," ",draw_style.font_size,1.0f
+        ).y;
+    }
 
     float text_x = GetTextX(
         content,
