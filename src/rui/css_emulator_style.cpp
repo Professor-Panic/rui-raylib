@@ -1622,6 +1622,25 @@ void ApplyResolvedDeclaration(
             }
             break;
 
+        case PropertyType::FontWeight:
+            if(std::holds_alternative<int>(value)) {
+                const int weight = std::get<int>(value);
+                if(weight == UI_FONT_WEIGHT_RELATIVE_BOLDER) {
+                    // CSS `bolder`: step up from the inherited weight.
+                    const int base = style.inherited_font_weight;
+                    style.font_weight = base < 350 ? 400 : base < 550 ? 700 : 900;
+                }
+                else if(weight == UI_FONT_WEIGHT_RELATIVE_LIGHTER) {
+                    // CSS `lighter`: step down from the inherited weight.
+                    const int base = style.inherited_font_weight;
+                    style.font_weight = base < 600 ? 100 : base < 800 ? 400 : 700;
+                }
+                else {
+                    style.font_weight = ClampUIFontWeight(weight);
+                }
+            }
+            break;
+
         case PropertyType::DisplayType:
             if(std::holds_alternative<DisplayType>(value)) {
                 style.display = std::get<DisplayType>(value);
@@ -2147,6 +2166,7 @@ ComputedStyle ResolveStyleUncached(
     // font-family and color inherit from the parent; a matching rule may
     // override below. (Reset to the inherited value before the cascade.)
     if(!style.inherited_font.empty()) style.font=style.inherited_font;
+    style.font_weight=ClampUIFontWeight(style.inherited_font_weight);
     if(style.inherited_text_color && !style.text_color_explicit) {
         style.text_color=*style.inherited_text_color;
     }
@@ -2435,6 +2455,7 @@ ComputedStyle MakeGeneratedPseudoBase(const ComputedStyle& owner) {
     style.border_color = BLANK;
     style.text_color = owner.text_color;
     style.font = owner.font;
+    style.font_weight = owner.font_weight;
     style.font_size = owner.font_size;
     style.opacity = owner.opacity;
     style.width = 0.0f;
@@ -2465,7 +2486,7 @@ Rectangle GeneratedPseudoPaintRect(
     ComputedStyle& style,
     UIGeneratedPseudoKind kind
 ) {
-    Font font = ResolveUIFont(style.font);
+    Font font = ResolveUIFont(style.font,style.font_weight);
     Vector2 text_size = style.generated_content.empty()
         ? Vector2{}
         : MeasureTextCached(font,style.generated_content.c_str(),style.font_size,1.0f);
@@ -2657,7 +2678,7 @@ void DrawGeneratedPseudoElement(
         );
 
         if(!style.generated_content.empty() && rect.width>0.0f && rect.height>0.0f) {
-            Font font=ResolveUIFont(style.font);
+            Font font=ResolveUIFont(style.font,style.font_weight);
             Rectangle content={
                 rect.x+style.padding.left,rect.y+style.padding.top,
                 std::max(0.0f,rect.width-style.padding.left-style.padding.right),

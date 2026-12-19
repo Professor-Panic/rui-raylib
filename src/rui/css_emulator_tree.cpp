@@ -1,4 +1,5 @@
 #include "css_emulator.h"
+#include "rui/detail/input_focus_transfer.h"
 
 namespace {
 UIComboBox* FindOpenComboBox(UIContainer& container) {
@@ -351,7 +352,9 @@ void CollectFocusableElements(
             }
             else if constexpr(IsUIInputV<T>) {
                 if(!group_disabled && !widget.disabled && widget.style.display != DisplayType::None) {
-                    focus.push_back({&widget.focused,&widget.rect});
+                    focus.push_back({&widget.focused,&widget.rect,&widget,[](void* ptr) {
+                        CommitUIInputOnBlur(*static_cast<T*>(ptr));
+                    },&widget.edit_buffer_active});
                 }
             }
             else if constexpr(std::is_same_v<T,UISelectable>) {
@@ -386,9 +389,13 @@ void CollectFocusableElements(
                         CollectFocusableElements(item->content,focus,group_disabled || item->disabled);
                     }
                 }
-                // UIViewport intentionally does not recurse here. It owns a
-                // transformed coordinate space and performs focus routing from
-                // UIViewport::Update after pushing its world-space input context.
+                // UIViewport owns a transformed coordinate space and routes
+                // focus from UIViewport::Update; ordinary components' children
+                // use this root's focus pass.
+                else if(dynamic_cast<UIViewport*>(widget.get()) == nullptr) {
+                    if(UIContainer* children = widget->ChildContainer())
+                        CollectFocusableElements(*children,focus,group_disabled);
+                }
             }
             else if constexpr(std::is_same_v<T,std::shared_ptr<UIContainer>>) {
                 if(widget) CollectFocusableElements(*widget,focus,group_disabled);
@@ -449,6 +456,35 @@ void CollectFocusableElements(
     }
 }
 
+namespace {
+// Preserve the old focus long enough to commit its active editor. All focus
+// flags are assigned first, then callbacks run, before any target processes
+// the same click/Tab. This also works when a tab switch skips the old subtree.
+// Restrict mouse focus to the actual overlay, rather than a covered field.
+// A null scope commits text fields only, preserving non-text popup focus.
+void UpdatePointerFocusInScope(UIContainer& root, UIContainer* scope) {
+    if(!IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) return;
+    std::vector<UIFocusEntry> all;
+    CollectFocusableElements(root,all);
+    if(scope == nullptr) {
+        rui::detail::ApplyInputFocusTransfer(all,nullptr,true);
+        return;
+    }
+    std::vector<UIFocusEntry> visible;
+    const bool previous_pointer_focus_collection = g_collecting_pointer_focus;
+    g_collecting_pointer_focus = true;
+    CollectFocusableElements(*scope,visible);
+    g_collecting_pointer_focus = previous_pointer_focus_collection;
+    bool* target = nullptr;
+    const Vector2 mouse = GetUIMousePosition();
+    for(const UIFocusEntry& entry : visible) {
+        if(entry.rect != nullptr && CheckCollisionPointRec(mouse,entry.rect->transform))
+            target = entry.focused;
+    }
+    rui::detail::ApplyInputFocusTransfer(all,target);
+}
+}
+
 void AdvanceKeyboardFocus(UIContainer& root) {
     std::vector<UIFocusEntry> focus;
     CollectFocusableElements(root,focus);
@@ -461,39 +497,16 @@ void AdvanceKeyboardFocus(UIContainer& root) {
             break;
         }
     }
-    for(UIFocusEntry& entry : focus) *entry.focused = false;
-
-    const bool reverse =
-        IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+    const bool reverse = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
     std::size_t next = 0;
-    if(current == focus.size()) {
-        next = reverse ? focus.size()-1 : 0;
-    }
-    else if(reverse) {
-        next = current == 0 ? focus.size()-1 : current-1;
-    }
-    else {
-        next = (current+1)%focus.size();
-    }
-    *focus[next].focused = true;
+    if(current == focus.size()) next = reverse ? focus.size()-1 : 0;
+    else if(reverse) next = current == 0 ? focus.size()-1 : current-1;
+    else next = (current+1)%focus.size();
+    rui::detail::ApplyInputFocusTransfer(focus,focus[next].focused);
 }
 
 void UpdatePointerFocus(UIContainer& root) {
-    if(!IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) return;
-    std::vector<UIFocusEntry> focus;
-    const bool previous_pointer_focus_collection=g_collecting_pointer_focus;
-    g_collecting_pointer_focus=true;
-    CollectFocusableElements(root,focus);
-    g_collecting_pointer_focus=previous_pointer_focus_collection;
-    UIFocusEntry* target = nullptr;
-    const Vector2 mouse = GetUIMousePosition();
-    for(UIFocusEntry& entry : focus) {
-        if(entry.rect != nullptr && CheckCollisionPointRec(mouse,entry.rect->transform)) {
-            target = &entry;
-        }
-    }
-    for(UIFocusEntry& entry : focus) *entry.focused = false;
-    if(target != nullptr) *target->focused = true;
+    UpdatePointerFocusInScope(root,&root);
 }
 
 Rectangle CompositeHeaderRectangle(
@@ -933,6 +946,20 @@ void UpdateContainerScroll(UIContainer& ui, bool disabled) {
     }
 }
 
+// raylib's SetMouseCursor() creates and installs a brand new platform cursor on
+// every call. Calling it every frame (even with the same value) makes the OS
+// cursor fight with itself and visibly flicker between the I-beam and the arrow,
+// especially while typing. Only touch the platform cursor when the request
+// actually changes.
+static void ApplyRequestedMouseCursor() {
+    static int applied_cursor = -1;
+    const MouseCursor cursor = CSS_UI_NUMERIC_DRAG_CURSOR ? MOUSE_CURSOR_RESIZE_EW : CSS_UI_REQUESTED_CURSOR;
+    const int requested = static_cast<int>(cursor);
+    if(requested == applied_cursor) return;
+    SetMouseCursor(cursor);
+    applied_cursor = requested;
+}
+
 void UpdateElements(
     UIContainer& ui,
     bool reset_cursor,
@@ -943,6 +970,8 @@ void UpdateElements(
     }
 
     if(reset_cursor) {
+        ++CSS_UI_INPUT_UPDATE_SERIAL;
+        CSS_UI_NUMERIC_DRAG_CURSOR = false;
         GetUIDragDropContext().BeginFrame();
         CSS_UI_SCROLL_INPUT_CONSUMED = false;
         CSS_UI_POINTER_INPUT_CONSUMED = false;
@@ -966,8 +995,11 @@ void UpdateElements(
             g_combo_captures_pointer || picker_captures_pointer || popup_captures_pointer;
 
         if(UIPopup* modal = FindOpenModal(ui)) {
-            if(!overlay_captures_pointer) UpdatePointerFocus(modal->content);
-            if(IsKeyPressed(KEY_TAB)) AdvanceKeyboardFocus(modal->content);
+            if(!overlay_captures_pointer) UpdatePointerFocusInScope(ui,&modal->content);
+            else if(g_open_popup && !g_combo_captures_pointer && !picker_captures_pointer)
+                UpdatePointerFocusInScope(ui,&g_open_popup->content);
+            else UpdatePointerFocusInScope(ui,nullptr);
+            if(CSS_UI_TAB_FOCUS_NAVIGATION_ENABLED && IsKeyPressed(KEY_TAB)) AdvanceKeyboardFocus(modal->content);
             UpdatePopup(*modal,false);
             if(CSS_UI_LAYOUT_CHANGE_REQUESTED && CSS_UI_ACTIVE_STYLE_SHEET != nullptr) {
                 CSS_UI_LAYOUT_CHANGE_REQUESTED = false;
@@ -978,10 +1010,14 @@ void UpdateElements(
                 );
             }
             GetUIDragDropContext().EndFrame();
+            ApplyRequestedMouseCursor();
             return;
         }
         if(!overlay_captures_pointer) UpdatePointerFocus(ui);
-        if(IsKeyPressed(KEY_TAB)) AdvanceKeyboardFocus(ui);
+        else if(g_open_popup && !g_combo_captures_pointer && !picker_captures_pointer)
+            UpdatePointerFocusInScope(ui,&g_open_popup->content);
+        else UpdatePointerFocusInScope(ui,nullptr);
+        if(CSS_UI_TAB_FOCUS_NAVIGATION_ENABLED && IsKeyPressed(KEY_TAB)) AdvanceKeyboardFocus(ui);
     }
 
     // Match the draw scissor hierarchy during interaction. When the pointer is
@@ -1033,7 +1069,7 @@ void UpdateElements(
                     const bool continue_clipped_capture=
                         interaction_clip.BlocksPointer() &&
                         !interaction_clip.HadPointerCaptureBefore() &&
-                        (widget.active || widget.dragging);
+                        (widget.active || widget.dragging || widget.focused);
 
                     // The color picker's own popup is the thing that may have
                     // just claimed CSS_UI_POINTER_INPUT_CONSUMED for the frame
@@ -1057,8 +1093,18 @@ void UpdateElements(
                         if(widget.bound_value != nullptr && widget.changed) {
                             *widget.bound_value = widget.value;
                         }
+                        const bool blur_changed = widget.blur_changed_serial != 0 &&
+                            widget.blur_changed_serial == CSS_UI_INPUT_UPDATE_SERIAL;
                         if(widget.changed && widget.on_change) widget.on_change(widget);
                         if(widget.submitted && widget.on_submit) widget.on_submit(widget);
+                        // on_change for a pre-traversal blur already fired. Keep
+                        // changed true for polling users without firing twice.
+                        widget.changed = widget.changed || blur_changed;
+                    }
+                    else if(!widget.focused && widget.edit_buffer_active) {
+                        // A host can clear focus without going through the
+                        // focus router, even while a popup blocks this widget.
+                        CommitUIInputOnBlur(widget);
                     }
                 }
                 else if constexpr(std::is_same_v<T,UISelectable>) {
@@ -1247,7 +1293,7 @@ void UpdateElements(
     }
     if(reset_cursor) {
         GetUIDragDropContext().EndFrame();
-        SetMouseCursor(CSS_UI_REQUESTED_CURSOR);
+        ApplyRequestedMouseCursor();
     }
 
     if(
@@ -1256,7 +1302,7 @@ void UpdateElements(
         CSS_UI_ACTIVE_STYLE_SHEET != nullptr
     ) {
         CSS_UI_LAYOUT_CHANGE_REQUESTED = false;
-        SetMouseCursor(CSS_UI_REQUESTED_CURSOR);
+        ApplyRequestedMouseCursor();
         LayoutContainer(
             ui,*CSS_UI_ACTIVE_STYLE_SHEET,
             static_cast<float>(GetScreenWidth()),
@@ -1410,7 +1456,7 @@ void DrawTabBar(
         DrawStyledTextBox(item,tab.title,style,TextAlign::Center);
         if(tab.closable || tabs.style.tab_closable.value_or(false)) {
             DrawTextEx(
-                ResolveUIFont(style.font),"x",
+                ResolveUIFont(style.font,style.font_weight),"x",
                 {item.x+item.width-item.height*0.55f,item.y+(item.height-style.font_size)*0.5f},
                 style.font_size,1.0f,style.text_color
             );
@@ -2430,7 +2476,7 @@ void DrawTooltip(
         SelectorState::None,
         style
     );
-    Font font = ResolveUIFont(style.font);
+    Font font = ResolveUIFont(style.font,style.font_weight);
     Vector2 measured = MeasureTextCached(
         font,owner->tooltip.c_str(),style.font_size,1.0f
     );

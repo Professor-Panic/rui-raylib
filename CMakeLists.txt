@@ -37,13 +37,7 @@ option(RUI_INSTALL
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-# Default installation location.
-# Can still be overridden with:
-#
-#   -DCMAKE_INSTALL_PREFIX=...
-#
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-
     set(
         CMAKE_INSTALL_PREFIX
         "C:/Libraries/rui"
@@ -51,28 +45,11 @@ if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
         "RUI installation directory"
         FORCE
     )
-
 endif()
 
 # ============================================================
 # Raylib configuration
 # ============================================================
-
-# ------------------------------------------------------------
-# Prebuilt raylib
-#
-# RUI does NOT build raylib.
-#
-# Expected:
-#
-#   C:/raylib/raylib/src/raylib.h
-#   C:/raylib/raylib/src/libraylib.a
-#
-# Override these from CMake if necessary:
-#
-#   -DRAYLIB_INCLUDE_DIR=...
-#   -DRAYLIB_LIBRARY=...
-# ------------------------------------------------------------
 
 set(
     RAYLIB_INCLUDE_DIR
@@ -153,25 +130,32 @@ endif()
 # Validate raylib
 # ============================================================
 
-if(NOT EXISTS "${RAYLIB_INCLUDE_DIR}/raylib.h")
+# If raylib is already provided by the parent project,
+# use that target instead of requiring a prebuilt installation.
 
-    message(FATAL_ERROR
-        "RUI: raylib.h was not found.\n"
-        "Expected:\n"
-        "  ${RAYLIB_INCLUDE_DIR}/raylib.h\n\n"
-        "Set RAYLIB_INCLUDE_DIR to the directory containing raylib.h."
-    )
+if(NOT TARGET raylib)
 
-endif()
+    if(NOT EXISTS "${RAYLIB_INCLUDE_DIR}/raylib.h")
 
-if(NOT EXISTS "${RAYLIB_LIBRARY}")
+        message(FATAL_ERROR
+            "RUI: raylib.h was not found.\n"
+            "Expected:\n"
+            "  ${RAYLIB_INCLUDE_DIR}/raylib.h\n\n"
+            "Set RAYLIB_INCLUDE_DIR to the directory containing raylib.h."
+        )
 
-    message(FATAL_ERROR
-        "RUI: prebuilt raylib library was not found.\n"
-        "Expected:\n"
-        "  ${RAYLIB_LIBRARY}\n\n"
-        "Set RAYLIB_LIBRARY to your prebuilt raylib library."
-    )
+    endif()
+
+    if(NOT EXISTS "${RAYLIB_LIBRARY}")
+
+        message(FATAL_ERROR
+            "RUI: prebuilt raylib library was not found.\n"
+            "Expected:\n"
+            "  ${RAYLIB_LIBRARY}\n\n"
+            "Set RAYLIB_LIBRARY to your prebuilt raylib library."
+        )
+
+    endif()
 
 endif()
 
@@ -348,11 +332,6 @@ endif()
 # ============================================================
 # Raylib dependency
 # ============================================================
-
-# RUI is static and requires raylib.
-#
-# PUBLIC means consumers of Rui::Rui inherit the raylib
-# dependency through the exported target.
 
 target_link_libraries(
     Rui

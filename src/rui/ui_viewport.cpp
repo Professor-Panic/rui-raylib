@@ -331,7 +331,7 @@ void UIViewport::Update(bool inherited_disabled) {
     if(!blocked && !CSS_UI_POINTER_INPUT_CONSUMED && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         UpdatePointerFocus(content);
     }
-    if(!blocked && focused && IsKeyPressed(KEY_TAB)) {
+    if(CSS_UI_TAB_FOCUS_NAVIGATION_ENABLED && !blocked && focused && IsKeyPressed(KEY_TAB)) {
         AdvanceKeyboardFocus(content);
     }
     UpdateElements(content,false,blocked);

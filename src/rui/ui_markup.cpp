@@ -5407,7 +5407,7 @@ bool ApplySyncedText(TWidget& widget, const std::string& text) {
     if(widget.text == text) return false;
     // Only a changed text *size* needs a new layout pass. Same-size updates
     // (digit counters, blinking values) just swap the string.
-    const Font font = ResolveUIFont(widget.style.font);
+    const Font font = ResolveUIFont(widget.style.font,widget.style.font_weight);
     const Vector2 before = MeasureTextCached(font,widget.text.c_str(),widget.style.font_size,1.0f);
     const Vector2 after = MeasureTextCached(font,text.c_str(),widget.style.font_size,1.0f);
     widget.text = text;

@@ -4,6 +4,9 @@
 #include "css_parser.h"
 #include "ui_markup.h"
 #include "component_registry.h"
+#include "rui/anim.h"
+#include "rui/drag_session.h"
+#include "rui/detail/drag_session_state.h"
 
 #include <string>
 
@@ -30,6 +33,8 @@ struct FrameOptions {
     // Expensive compatibility mode for code that mutates public layout fields
     // without calling InvalidateLayout(). Keep false for retained-mode speed.
     bool detect_layout_mutations = false;
+    // Set false when the host application reserves Tab for its own shortcut.
+    bool tab_focus_navigation = true;
 };
 
 class Context {
@@ -64,6 +69,19 @@ public:
 
     void Update(const FrameOptions& options = {});
     void Draw() const;
+
+    // Committed, left-button custom component drag. Independent of legacy
+    // markup dragType/dropTypes bindings. Call BeginDrag after a threshold.
+    void BeginDrag(std::string payloadType, UIXValue payload, std::string label, int sourceComponentId);
+    const DragSession* CurrentDrag() const { return drag_state_.Current(); }
+    void EndDrag();
+    void CancelDrag();
+    // Report only from an eligible hovered target during Update; default false.
+    void SetHoverAccepts(bool accepts) { drag_state_.SetHoverAccepts(accepts); }
+    // True on the release/cancel frame as well, for host pointer handling.
+    bool DragCapturedThisFrame() const { return drag_state_.CapturedThisFrame(); }
+    // Available during the Context's update pass (including UpdateContent).
+    static Context* UpdatingContext();
 
     // Global interaction queries. Read these after Update() for the current
     // frame. HasFocus() is a convenience alias for HasKeyboardFocus().
@@ -127,6 +145,7 @@ private:
     // Runs the focused widget's onKey bindings (once per frame).
     void DispatchKeyEvents();
 
+    detail::DragSessionState<DragSession> drag_state_;
     std::string focus_key_;
     std::string style_source_;
     UIXBuildOptions build_options_;

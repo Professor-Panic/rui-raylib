@@ -43,6 +43,12 @@ std::optional<CSSLength> ParseCSSFontSizeLength(
     std::string value
 );
 
+// font-weight: 1..1000, normal, bold, bolder, lighter. bolder/lighter return
+// UI_FONT_WEIGHT_RELATIVE_* sentinels resolved when the style is computed.
+std::optional<int> ParseCSSFontWeight(
+    std::string value
+);
+
 std::optional<float> ParseCSSOpacity(
     std::string value
 );

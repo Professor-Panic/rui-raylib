@@ -205,6 +205,7 @@ void InheritSelectorAncestors(
     child_style.sibling_count = sibling_count;
     child_style.inherited_custom_properties = parent.style.custom_properties;
     child_style.inherited_font = parent.style.font;
+    child_style.inherited_font_weight = parent.style.font_weight;
     child_style.inherited_text_color = parent.style.text_color;
     child_style.selector_ancestors =
         parent.style.selector_ancestors;
@@ -235,6 +236,7 @@ void InheritCompositeContentAncestors(
 ) {
     content_style.inherited_custom_properties = owner_style.custom_properties;
     content_style.inherited_font = owner_style.font;
+    content_style.inherited_font_weight = owner_style.font_weight;
     content_style.inherited_text_color = owner_style.text_color;
     content_style.selector_ancestors =
         owner_style.selector_ancestors;
@@ -430,7 +432,7 @@ float MeasureCompositeHeaderWidth(
     bool show_arrow = true,
     bool show_close = false
 ) {
-    Font font = ResolveUIFont(style.font);
+    Font font = ResolveUIFont(style.font,style.font_weight);
 
     const Vector2 measured = MeasureTextCached(
         font,
@@ -690,7 +692,7 @@ void LayoutContainerPass(UIContainer& ui,const StyleSheet& style_sheet,float con
                     );
 
                     Font button_font =
-                        ResolveUIFont(widget.style.font);
+                        ResolveUIFont(widget.style.font,widget.style.font_weight);
 
                     Vector2 button_text_size =
                         MeasureTextCached(
@@ -734,7 +736,7 @@ void LayoutContainerPass(UIContainer& ui,const StyleSheet& style_sheet,float con
                     );
 
                     Font font =
-                        ResolveUIFont(widget.style.font);
+                        ResolveUIFont(widget.style.font,widget.style.font_weight);
 
                     widget.text_size = MeasureTextCached(
                         font,
@@ -848,7 +850,7 @@ void LayoutContainerPass(UIContainer& ui,const StyleSheet& style_sheet,float con
                         widget.rect.transform.height = widget.style.height;
                     }
                     else {
-                        Font input_font = ResolveUIFont(widget.style.font);
+                        Font input_font = ResolveUIFont(widget.style.font,widget.style.font_weight);
                         const float line_height = MeasureTextCached(
                             input_font, "Ag", widget.style.font_size, 1.0f
                         ).y;

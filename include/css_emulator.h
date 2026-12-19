@@ -3,6 +3,7 @@
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
+#include "rui/detail/input_drag_gesture.h"
 #include <algorithm>
 #include <any>
 #include <array>
@@ -647,6 +648,9 @@ enum class PropertyType {
     ,TransformOriginX
     ,TransformOriginY
     ,TransformOrigin
+    // Appended to keep existing numeric values stable. Stored in
+    // ComputedStyle::font_weight (int, 1..1000) and inherited like font-family.
+    ,FontWeight
 };
 
 struct UITransitionSpec {
@@ -894,7 +898,15 @@ inline bool CSS_UI_LAYOUT_CHANGE_REQUESTED = false;
 inline bool CSS_UI_SCROLL_INPUT_CONSUMED = false;
 // Prevent popup interactions from clicking controls drawn underneath.
 inline bool CSS_UI_POINTER_INPUT_CONSUMED = false;
+// Set for the frame when an editable input owns Enter/Space, so the same key cannot activate a stale button.
+inline bool CSS_UI_KEYBOARD_INPUT_CONSUMED = false;
+// A host application may reserve Tab for an application-level mode switch.
+inline bool CSS_UI_TAB_FOCUS_NAVIGATION_ENABLED = true;
 inline MouseCursor CSS_UI_REQUESTED_CURSOR = MOUSE_CURSOR_DEFAULT;
+// Priority cursor request for a captured numeric scrub, even outside its field.
+inline bool CSS_UI_NUMERIC_DRAG_CURSOR = false;
+// Root update serial keeps pre-traversal blur notifications observable once.
+inline std::uint64_t CSS_UI_INPUT_UPDATE_SERIAL = 0;
 inline float CSS_UI_VIEWPORT_WIDTH = 0.0f;
 // Temporary diagnostic switch — see the TraceLog call at the end of
 // DrawUICompositedLayer in ui_effects.cpp. Set to true to get console
@@ -1045,7 +1057,7 @@ inline constexpr const char* CSS_UI_SPLITTER_HANDLE_PART ="__css-ui-splitter-han
 //--------------------------------------------------------------------
 
 
-constexpr std::array<const char*, 131> property_names = {
+constexpr std::array<const char*, 132> property_names = {
     "background-color",
     "border-color",
     "border-width",
@@ -1176,8 +1188,14 @@ constexpr std::array<const char*, 131> property_names = {
     "justify-self",
     "transform-origin-x",
     "transform-origin-y",
-    "transform-origin"
+    "transform-origin",
+    "font-weight"
 };
+
+static_assert(
+    property_names.size() == static_cast<std::size_t>(PropertyType::FontWeight)+1,
+    "property_names must have exactly one entry per PropertyType"
+);
 
 //--------------------------------------------------------------------
 // Shared style data
@@ -1211,11 +1229,73 @@ inline const std::unordered_map<std::string,Font>* CSS_UI_ACTIVE_FONTS = nullptr
 
 void SetUIFontRegistry(const std::unordered_map<std::string,Font>& fonts);
 
-Font ResolveUIFont(const std::string& name);
+// CSS-style numeric font weights. Any integer 1..1000 is accepted anywhere a
+// weight is expected; these are just the conventional names.
+enum class UIFontWeight : int {
+    Thin = 100,
+    ExtraLight = 200,
+    Light = 300,
+    Regular = 400,
+    Normal = 400,
+    Medium = 500,
+    SemiBold = 600,
+    Bold = 700,
+    ExtraBold = 800,
+    Black = 900
+};
+
+inline constexpr int UI_FONT_WEIGHT_NORMAL = 400;
+inline constexpr int UI_FONT_WEIGHT_BOLD = 700;
+inline constexpr int UI_FONT_WEIGHT_MIN = 1;
+inline constexpr int UI_FONT_WEIGHT_MAX = 1000;
+// Parser sentinels for `font-weight: bolder|lighter`; resolved against the
+// inherited weight when the style is computed, never stored.
+inline constexpr int UI_FONT_WEIGHT_RELATIVE_BOLDER = -1;
+inline constexpr int UI_FONT_WEIGHT_RELATIVE_LIGHTER = -2;
+
+// Clamps to 1..1000.
+int ClampUIFontWeight(int weight);
+
+// Key used inside the font registry. Weight 400 uses the plain family name
+// (so fonts registered before weights existed keep working); every other
+// weight uses "<family>\x1F<weight>".
+std::string MakeUIFontKey(const std::string& family,int weight);
+
+// Resolves a CSS font-family list (e.g. "Inter, sans-serif") at `weight`.
+// If the chosen family has no face at that weight, the nearest available face
+// is used following the CSS font-matching rules (see PickUIFontWeight). A
+// weight of 400 is the default, so existing callers are unaffected.
+Font ResolveUIFont(const std::string& name,int weight = UI_FONT_WEIGHT_NORMAL);
+
+// The weight that ResolveUIFont would actually use for the first family in
+// `name` that is registered, or -1 if none of the families are registered
+// (the built-in default font is then used and has no declared weight).
+int ResolveUIFontWeight(const std::string& name,int weight);
+
+// Which loaded weight best matches `desired` among `available` (sorted
+// ascending, non-empty). Implements CSS font-weight fallback:
+//   desired 400   -> 500, then lighter (descending), then heavier
+//   desired 500   -> 400, then lighter, then heavier
+//   desired < 400 -> lighter (descending), then heavier (ascending)
+//   desired > 500 -> heavier (ascending), then lighter (descending)
+int PickUIFontWeight(const std::vector<int>& available,int desired);
+
+// Weights loaded for a family (sorted ascending); empty if unknown.
+std::vector<int> UIFontWeightsFor(
+    const std::unordered_map<std::string,Font>& fonts,
+    const std::string& family
+);
 
 // Draws text on whole-pixel coordinates. The glyph atlas is sampled with a
 // bilinear filter, so a fractional position (for example the vertical-centering
 // half pixel) smears small text. Every text draw goes through this.
+// Optional app hooks. Sizer: return a face rasterised at exactly `pixel_size`
+// so text is drawn 1:1 instead of being resampled (blurry).
+// Fallback family: used when a style names no registered font.
+using UIFontSizer = Font (*)(Font font,int pixel_size);
+inline UIFontSizer g_ui_font_sizer = nullptr;
+inline std::string g_ui_fallback_family;
+
 inline void DrawUIText(
     Font font,
     const char* text,
@@ -1226,6 +1306,13 @@ inline void DrawUIText(
 ) {
     position.x = std::round(position.x);
     position.y = std::round(position.y);
+    if(g_ui_font_sizer != nullptr) {
+        const int pixels = static_cast<int>(std::round(font_size));
+        if(pixels > 0) {
+            font = g_ui_font_sizer(font,pixels);
+            font_size = static_cast<float>(pixels);
+        }
+    }
     DrawTextEx(font,text,position,font_size,spacing,tint);
 }
 
@@ -1238,7 +1325,9 @@ bool AddUIFont(
     int base_size = 32,
     // Codepoints to rasterise. Empty = default set (ASCII, Latin-1, Latin
     // Extended-A, common punctuation, arrows, symbols).
-    const std::vector<int>& codepoints = {}
+    const std::vector<int>& codepoints = {},
+    // Weight this file provides for `name` (1..1000, 400 = regular).
+    int weight = UI_FONT_WEIGHT_NORMAL
 );
 
 std::vector<int> DefaultUICodepoints();
@@ -1345,6 +1434,7 @@ struct ComputedStyle {
     // font-family inherits like in CSS: seeded from the parent's computed font
     // and overridden only when a matching rule sets font-family.
     std::string inherited_font;
+    int inherited_font_weight = UI_FONT_WEIGHT_NORMAL;
     // color inherits too. `*_inherited` records that the current value came
     // from inheritance (so it follows the parent) rather than from a rule or
     // the C++ fluent API (which stay in force).
@@ -1395,6 +1485,9 @@ struct ComputedStyle {
     std::optional<CSSLength> bottom_length;
 
     std::string font="default";    
+    // CSS font-weight (1..1000). Inherited; resolved against the font registry
+    // by ResolveUIFont(font,font_weight) with nearest-weight fallback.
+    int font_weight = UI_FONT_WEIGHT_NORMAL;
     FlexDirection flex_direction = FlexDirection::Row;
     FlexWrap flex_wrap = FlexWrap::NoWrap;
     JustifyContent justify_content = JustifyContent::FlexStart;
@@ -1595,6 +1688,23 @@ Vector2 MeasureTextCached(
     float font_size,
     float spacing
 );
+
+// Like MeasureTextCached, but an empty string still reports the height of a
+// normal line (measured from a space). raylib returns {0,0} for "", which made
+// an empty input vertically place its text/caret at the wrong spot until the
+// first character was typed.
+inline Vector2 MeasureInputTextCached(
+    Font font,
+    const char* text,
+    float font_size,
+    float spacing
+) {
+    Vector2 size = MeasureTextCached(font,text,font_size,spacing);
+    if(text == nullptr || text[0] == '\0' || size.y <= 0.0f) {
+        size.y = MeasureTextCached(font," ",font_size,spacing).y;
+    }
+    return size;
+}
 
 //--------------------------------------------------------------------
 // Commands, drag/drop, and element base
@@ -2547,6 +2657,8 @@ struct UIInput : UIStyleFluent<UIInput<T>> {
     float drag_speed = 0.01f;
     T drag_start_value{};
     float drag_accumulator = 0.0f;
+    rui::detail::InputDragGesture drag_gesture;
+    bool drag_focus_stepping = false;
     UISliderOrientation slider_orientation = UISliderOrientation::Horizontal;
     bool slider_show_value = true;
     float slider_value_width = 72.0f;
@@ -2563,8 +2675,8 @@ struct UIInput : UIStyleFluent<UIInput<T>> {
     std::shared_ptr<UIInput<std::string>> hex_input;
     bool hex_input_was_focused = false;
     bool hex_input_initialized = false;
-    // Text-entry state. Drag numeric inputs enter this same editing path on
-    // a double click while retaining normal single-click drag behavior.
+    // Text-entry state. Numeric drag fields enter text mode on the first click
+    // and switch to scrubbing only after a held horizontal movement threshold.
     bool submitted = false;
     std::size_t max_characters = 64;
     // Numeric text entry accepts arithmetic expressions (e.g. "10*8",
@@ -2576,14 +2688,16 @@ struct UIInput : UIStyleFluent<UIInput<T>> {
     // True once edit_buffer holds the live text of the current edit session.
     // Distinguishes "not seeded yet" from "user emptied it".
     bool edit_buffer_active = false;
+    // The seed lets an untouched, rounded display token retain its full value.
+    std::string edit_initial_text;
+    std::uint64_t blur_changed_serial = 0;
     bool drag_text_editing = false;
     // Drag-mode text editing starts with the complete numeric token selected.
     // The first typed character replaces the old value, matching native numeric
     // field behavior without introducing a full caret/selection subsystem.
     bool drag_text_select_all = false;
     // Shared caret/selection state for every editable input mode.  The same
-    // state is used by instant text/numeric inputs and by drag inputs while
-    // they are in double-click text-edit mode.
+    // state is used by instant text/numeric inputs and drag text editors.
     std::size_t text_caret = 0;
     std::size_t text_anchor = 0;
     std::size_t text_selection_start = 0;
@@ -4012,13 +4126,41 @@ struct UI {
     UIContainer root;
     std::unordered_map<std::string,Font> fonts;
 
+    // Loads one face of a family. Load several files under the same `name`
+    // with different weights to make a family:
+    //   ui.LoadFont("Inter","Inter-Regular.ttf",32,{},400);
+    //   ui.LoadFont("Inter","Inter-Bold.ttf",32,{},700);
+    // then use `font-family: Inter; font-weight: 700;` in RCSS.
     bool LoadFont(
         const std::string& name,
         const std::string& path,
         int base_size = 32,
+        const std::vector<int>& codepoints = {},
+        int weight = UI_FONT_WEIGHT_NORMAL
+    ) {
+        return AddUIFont(fonts,name,path,base_size,codepoints,weight);
+    }
+
+    // Weight-first overload: ui.LoadFont("Inter","Inter-Bold.ttf",UIFontWeight::Bold);
+    // (Takes an enum so a plain int third argument still means base_size.)
+    bool LoadFont(
+        const std::string& name,
+        const std::string& path,
+        UIFontWeight weight,
+        int base_size = 32,
         const std::vector<int>& codepoints = {}
     ) {
-        return AddUIFont(fonts,name,path,base_size,codepoints);
+        return AddUIFont(fonts,name,path,base_size,codepoints,static_cast<int>(weight));
+    }
+
+    bool HasFont(const std::string& name,int weight = UI_FONT_WEIGHT_NORMAL) const {
+        auto found = fonts.find(MakeUIFontKey(name,weight));
+        return found != fonts.end() && found->second.texture.id != 0;
+    }
+
+    // Weights loaded for a family, ascending.
+    std::vector<int> FontWeights(const std::string& name) const {
+        return UIFontWeightsFor(fonts,name);
     }
 
     void ActivateFonts() const {
@@ -4782,6 +4924,17 @@ void LayoutContainer(
     bool force_layout = false
 );
 
+// Commits an active text buffer, updates bindings and emits on_change on real
+// focus loss. Explicit on_submit remains reserved for Enter.
+void CommitUIInputOnBlur(UIInput<float>&);
+void CommitUIInputOnBlur(UIInput<int>&);
+void CommitUIInputOnBlur(UIInput<Vector2>&);
+void CommitUIInputOnBlur(UIInput<Vector3>&);
+void CommitUIInputOnBlur(UIInput<Vector4>&);
+void CommitUIInputOnBlur(UIInput<Color>&);
+void CommitUIInputOnBlur(UIInput<std::string>&);
+void CommitUIInputOnBlur(UIInput<bool>&);
+
 // Concrete input overloads keep template implementations out of consumer translation units.
 void UpdateInput(UIInput<float>& input);
 void UpdateInput(UIInput<int>& input);
@@ -5167,7 +5320,7 @@ inline void StepInputValue(UIInput<T>& input, int direction) {
                 input.step * static_cast<T>(direction)
             )
         );
-        input.changed = input.value != old_value;
+        input.changed = input.changed || input.value != old_value;
 
         if(input.focused) {
             input.edit_buffer = FormatInputValue(input.value);
@@ -5249,35 +5402,6 @@ inline constexpr int VectorComponentCount<Vector3> = 3;
 
 template <>
 inline constexpr int VectorComponentCount<Vector4> = 4;
-
-template <typename T>
-inline bool RegisterDragInputClick(
-    UIInput<T>& input,
-    Vector2 position,
-    int component = -1
-) {
-    constexpr double kDoubleClickSeconds = 0.30;
-    constexpr float kDoubleClickDistance = 5.0f;
-
-    const double now = GetTime();
-    const float dx = position.x-input.last_drag_click_position.x;
-    const float dy = position.y-input.last_drag_click_position.y;
-    const bool same_component = component == input.last_drag_click_component;
-    const bool close_enough =
-        dx*dx+dy*dy <= kDoubleClickDistance*kDoubleClickDistance;
-    const bool double_click =
-        input.last_drag_click_time >= 0.0 &&
-        now-input.last_drag_click_time <= kDoubleClickSeconds &&
-        same_component &&
-        close_enough;
-
-    // Consume the completed pair so a triple click does not immediately
-    // start another edit session.
-    input.last_drag_click_time = double_click ? -1.0 : now;
-    input.last_drag_click_position = position;
-    input.last_drag_click_component = component;
-    return double_click;
-}
 
 template <typename T>
 inline bool UIInputHasTextSelection(const UIInput<T>& input) {
@@ -5428,7 +5552,7 @@ inline void UIInputSetCaretFromMouse(
     float mouse_x,
     bool extend_selection
 ) {
-    Font font = ResolveUIFont(style.font);
+    Font font = ResolveUIFont(style.font,style.font_weight);
     const float text_width = MeasureTextEx(
         font,buffer.c_str(),style.font_size,1.0f
     ).x;
@@ -5733,6 +5857,125 @@ inline bool CommitVectorInputTextEdit(UIInput<T>& input) {
 }
 
 template <typename T>
+inline bool CommitScalarInputTextEdit(UIInput<T>& input) {
+    static_assert(
+        std::is_arithmetic_v<T>,
+        "CommitScalarInputTextEdit requires a numeric input"
+    );
+
+    const bool blank = std::all_of(
+        input.edit_buffer.begin(),input.edit_buffer.end(),
+        [](unsigned char c){ return std::isspace(c) != 0; }
+    );
+
+    // An emptied field commits as zero (clamped to the input's range).
+    // Anything else that fails to parse leaves the value untouched.
+    double result = 0.0;
+    if(!blank && !UIEvaluateInputExpression(input.edit_buffer,result)) {
+        return false;
+    }
+
+    const T old_value = input.value;
+    T next{};
+    if constexpr(std::is_integral_v<T>) {
+        // Expressions can produce fractions (20*0.5, 7/2): truncate toward zero.
+        const double truncated = std::trunc(result);
+        const double low  = static_cast<double>(std::numeric_limits<T>::lowest());
+        const double high = static_cast<double>(std::numeric_limits<T>::max());
+        next = static_cast<T>(std::clamp(truncated,low,high));
+    }
+    else {
+        next = static_cast<T>(result);
+    }
+    input.value = SnapInputValue(input,next);
+
+    const bool changed = input.value != old_value;
+    input.changed = input.changed || changed;
+    return changed;
+}
+
+// Shared text session lifecycle. Buffer liveness is separate from keyboard
+// focus and from whether the buffer happens to be empty.
+bool CommitColorDragTextEdit(UIInput<Color>& input);
+
+template <typename T>
+inline void BeginUIInputTextEdit(UIInput<T>& input, std::string& buffer, std::string seed) {
+    buffer = std::move(seed);
+    input.edit_initial_text = buffer;
+    input.edit_buffer_active = true;
+    input.drag_text_editing = input.input_type == InputType::Drag;
+    input.drag_focus_stepping = false;
+    UIInputSelectAllText(input,buffer);
+}
+
+template <typename T>
+inline void EndUIInputTextEdit(UIInput<T>& input, bool commit) {
+    if(input.edit_buffer_active && commit) {
+        if constexpr(VectorComponentCount<T> > 0 || std::is_same_v<T,Color>) {
+            if(input.active_component >= 0 && input.active_component < 4 &&
+               input.component_buffers[input.active_component] != input.edit_initial_text) {
+                if constexpr(std::is_same_v<T,Color>) CommitColorDragTextEdit(input);
+                else CommitVectorInputTextEdit(input);
+            }
+        }
+        else if constexpr(std::is_same_v<T,std::string>) {
+            if(input.edit_buffer != input.edit_initial_text && input.edit_buffer != input.value) {
+                input.value = input.edit_buffer;
+                input.changed = true;
+            }
+        }
+        else if constexpr(SupportsInputStepButtons<T>) {
+            if(input.edit_buffer != input.edit_initial_text) CommitScalarInputTextEdit(input);
+        }
+    }
+    input.edit_buffer_active = false;
+    input.edit_initial_text.clear();
+    input.edit_buffer.clear();
+    input.drag_text_editing = false;
+    input.text_mouse_selecting = false;
+    UIInputCollapseTextSelection(input,0);
+    input.drag_gesture.Cancel();
+}
+
+template <typename T>
+inline void ClearUIInputInteraction(UIInput<T>& input) {
+    input.focused = false;
+    input.active = false;
+    input.dragging = false;
+    input.drag_focus_stepping = false;
+    input.active_component = -1;
+    input.drag_gesture.Cancel();
+}
+
+// Called after a press has already armed drag_gesture. A pure click never
+// changes the numeric value and leaves the text edit session active.
+template <typename T>
+inline float UpdateUIInputDragGesture(UIInput<T>& input, float mouse_x) {
+    const bool held = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsWindowFocused();
+    if(!held) {
+        input.drag_gesture.Cancel();
+        input.dragging = false;
+        return 0.0f;
+    }
+    float delta = 0.0f;
+    if(input.drag_gesture.TryStart(mouse_x,held,delta)) {
+        // If the user typed a value before starting another scrub, use that
+        // committed value as the base, not the stale press-time value.
+        EndUIInputTextEdit(input,true);
+        input.drag_start_value = input.value;
+        input.drag_accumulator = 0.0f;
+        input.dragging = true;
+        input.drag_focus_stepping = true;
+    }
+    else if(input.dragging) delta = GetUIMouseDelta().x;
+    if(input.dragging) {
+        CSS_UI_NUMERIC_DRAG_CURSOR = true;
+        CSS_UI_REQUESTED_CURSOR = MOUSE_CURSOR_RESIZE_EW;
+    }
+    return delta;
+}
+
+template <typename T>
 inline void UpdateVectorInput(UIInput<T>& input) {
     if(UpdateTriggerInput(input)) {
         return;
@@ -5787,155 +6030,71 @@ inline void UpdateVectorInput(UIInput<T>& input) {
         );
     }
 
-    if(
-        input.input_type == InputType::Instant &&
-        hovered_component >= 0
-    ) {
-        CSS_UI_REQUESTED_CURSOR =
-            MOUSE_CURSOR_IBEAM;
+    const bool text_mode = input.input_type == InputType::Instant || input.input_type == InputType::Drag;
+    if(!input.focused && input.edit_buffer_active) {
+        EndUIInputTextEdit(input,true);
+        ClearUIInputInteraction(input);
     }
-    else if(
-        input.input_type == InputType::Drag &&
-        hovered_component >= 0
-    ) {
-        CSS_UI_REQUESTED_CURSOR =
-            input.drag_text_editing &&
-            input.active_component == hovered_component
-                ? MOUSE_CURSOR_IBEAM
-                : MOUSE_CURSOR_RESIZE_EW;
+    if(hovered_component >= 0) {
+        CSS_UI_REQUESTED_CURSOR = text_mode ? MOUSE_CURSOR_IBEAM : MOUSE_CURSOR_POINTING_HAND;
     }
-    else if(
-        input.input_type == InputType::Slider &&
-        hovered_component >= 0
-    ) {
-        CSS_UI_REQUESTED_CURSOR =
-            MOUSE_CURSOR_POINTING_HAND;
-    }
+
+    auto component_rect = [&](int index) {
+        return Rectangle{content.x+component_width*static_cast<float>(index),
+                         content.y,component_width,content.height};
+    };
+    auto begin_text = [&]() {
+        if(input.active_component < 0) input.active_component = 0;
+        const float* component = GetVectorComponent(input.value,input.active_component);
+        if(component) BeginUIInputTextEdit(input,input.component_buffers[input.active_component],
+                                          FormatInputValue(*component));
+    };
 
     if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-        const int previous_component = input.active_component;
-        const bool was_drag_text_editing = input.drag_text_editing;
-        const bool drag_double_click =
-            input.input_type == InputType::Drag &&
-            hovered_component >= 0 &&
-            RegisterDragInputClick(input,mouse,hovered_component);
-
-        if(
-            was_drag_text_editing &&
-            (hovered_component < 0 || hovered_component != previous_component)
-        ) {
-            CommitVectorInputTextEdit(input);
-            input.drag_text_editing = false;
-            input.drag_text_select_all = false;
-        }
-
-        input.focused = input.hovered;
+        if(input.edit_buffer_active && hovered_component != input.active_component)
+            EndUIInputTextEdit(input,true);
+        input.focused = hovered_component >= 0;
         input.dragging = false;
+        input.drag_gesture.Cancel();
+        input.text_mouse_selecting = false;
 
-        if(hovered_component >= 0) {
+        if(input.focused) {
             input.active_component = hovered_component;
-
-            float* component = GetVectorComponent(
-                input.value,input.active_component
-            );
-            if(
-                component != nullptr &&
-                !(
-                    was_drag_text_editing &&
-                    hovered_component == previous_component
-                )
-            ) {
-                input.component_buffers[input.active_component] =
-                    TextFormat("%.2f",*component);
+            if(text_mode) {
+                if(!input.edit_buffer_active) begin_text();
+                else {
+                    UIInputSetCaretFromMouse(input,input.component_buffers[input.active_component],
+                        component_rect(input.active_component),input.style,mouse.x,
+                        IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT));
+                    if(input.input_type == InputType::Instant) input.text_mouse_selecting = true;
+                }
+                if(input.input_type == InputType::Drag) input.drag_gesture.Press(mouse.x);
             }
-
-            if(drag_double_click) {
-                input.drag_text_editing = true;
-                input.focused = true;
-                input.dragging = false;
-                UIInputSelectAllText(
-                    input,
-                    input.component_buffers[input.active_component]
-                );
-                input.caret_frame_counter = 0;
-            }
-            else if(
-                input.input_type == InputType::Slider ||
-                (
-                    input.input_type == InputType::Drag &&
-                    !input.drag_text_editing
-                )
-            ) {
+            else if(input.input_type == InputType::Slider) {
                 input.dragging = true;
                 input.drag_start_value = input.value;
                 input.drag_accumulator = 0.0f;
             }
-
-            if(
-                !drag_double_click &&
-                (
-                    input.input_type == InputType::Instant ||
-                    input.drag_text_editing
-                )
-            ) {
-                Rectangle component_rect = {
-                    content.x + component_width*static_cast<float>(input.active_component),
-                    content.y,
-                    component_width,
-                    content.height
-                };
-                const bool extend =
-                    IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-                UIInputSetCaretFromMouse(
-                    input,
-                    input.component_buffers[input.active_component],
-                    component_rect,
-                    input.style,
-                    mouse.x,
-                    extend
-                );
-                input.text_mouse_selecting = true;
-            }
         }
-        else {
-            input.active_component = -1;
-            if(input.input_type == InputType::Drag) {
-                input.drag_text_editing = false;
-                input.drag_text_select_all = false;
-                input.last_drag_click_time = -1.0;
-            }
-        }
+        else ClearUIInputInteraction(input);
+    }
+    else if(input.focused && text_mode && !input.edit_buffer_active &&
+            !input.drag_focus_stepping && !input.dragging) {
+        // Focus established by Tab or the host instead of a pointer press.
+        begin_text();
     }
 
-    if(IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+    float drag_delta = 0.0f;
+    if(input.input_type == InputType::Drag) drag_delta = UpdateUIInputDragGesture(input,mouse.x);
+    if(!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
         input.dragging = false;
         input.text_mouse_selecting = false;
     }
-
-    if(
-        input.text_mouse_selecting &&
-        IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
-        input.focused &&
-        input.active_component >= 0 &&
-        (input.input_type == InputType::Instant || input.drag_text_editing)
-    ) {
-        Rectangle component_rect = {
-            content.x + component_width*static_cast<float>(input.active_component),
-            content.y,
-            component_width,
-            content.height
-        };
-        UIInputSetCaretFromMouse(
-            input,
-            input.component_buffers[input.active_component],
-            component_rect,
-            input.style,
-            mouse.x,
-            true
-        );
+    if(input.text_mouse_selecting && input.focused && input.active_component >= 0 && input.edit_buffer_active) {
+        UIInputSetCaretFromMouse(input,input.component_buffers[input.active_component],
+            component_rect(input.active_component),input.style,mouse.x,true);
     }
-
-    input.active = input.dragging;
+    input.active = input.dragging || input.drag_gesture.Pending();
 
     /*
      * Slider interaction
@@ -6029,8 +6188,7 @@ inline void UpdateVectorInput(UIInput<T>& input) {
 
             *value_component = next_value;
 
-            input.changed =
-                *value_component != old_value;
+            input.changed = input.changed || *value_component != old_value;
         }
     }
 
@@ -6090,7 +6248,7 @@ inline void UpdateVectorInput(UIInput<T>& input) {
 
         // Accumulate horizontal mouse movement using the configured drag speed.
         input.drag_accumulator +=
-            GetUIMouseDelta().x *
+            drag_delta *
             input.drag_speed *
             modifier;
 
@@ -6136,8 +6294,7 @@ inline void UpdateVectorInput(UIInput<T>& input) {
 
             *value_component = next_value;
 
-            input.changed =
-                *value_component != old_value;
+            input.changed = input.changed || *value_component != old_value;
         }
     }
 
@@ -6216,8 +6373,7 @@ inline void UpdateVectorInput(UIInput<T>& input) {
 
                 *value_component = next_value;
 
-                input.changed =
-                    *value_component != old_value;
+                input.changed = input.changed || *value_component != old_value;
             }
         }
     }
@@ -6305,8 +6461,7 @@ inline void UpdateVectorInput(UIInput<T>& input) {
 
                 *value_component = next_value;
 
-                input.changed =
-                    *value_component != old_value;
+                input.changed = input.changed || *value_component != old_value;
             }
         }
     }
@@ -6340,8 +6495,7 @@ inline void UpdateVectorInput(UIInput<T>& input) {
     }
 
     /*
-     * Text editing. Instant inputs enter on a normal click; drag inputs enter
-     * only after a double click on the same component.
+     * Both instant and drag fields edit text after a normal click.
      */
     if(
         (
@@ -6351,7 +6505,7 @@ inline void UpdateVectorInput(UIInput<T>& input) {
                 input.drag_text_editing
             )
         ) &&
-        input.focused &&
+        input.focused && input.edit_buffer_active &&
         input.active_component >= 0
     ) {
         std::string& buffer =
@@ -6402,28 +6556,15 @@ inline void UpdateVectorInput(UIInput<T>& input) {
         }
 
         if(IsKeyPressed(KEY_ENTER)) {
-            CommitVectorInputTextEdit(input);
+            EndUIInputTextEdit(input,true);
             input.submitted = true;
-            input.focused = false;
-            input.drag_text_editing = false;
-            input.drag_text_select_all = false;
-            input.text_mouse_selecting = false;
-            UIInputCollapseTextSelection(input,0);
-            input.last_drag_click_time = -1.0;
-            input.active_component = -1;
-            buffer.clear();
+            ClearUIInputInteraction(input);
+        }
+        else if(IsKeyPressed(KEY_ESCAPE)) {
+            EndUIInputTextEdit(input,false);
+            ClearUIInputInteraction(input);
         }
 
-        if(IsKeyPressed(KEY_ESCAPE)) {
-            input.focused = false;
-            input.drag_text_editing = false;
-            input.drag_text_select_all = false;
-            input.text_mouse_selecting = false;
-            UIInputCollapseTextSelection(input,0);
-            input.last_drag_click_time = -1.0;
-            input.active_component = -1;
-            buffer.clear();
-        }
     }
 }
 #endif // CSS_UI_INTERNAL_TEMPLATES
@@ -6466,44 +6607,6 @@ void UpdateInput(UIInput<Color>& input);
 
 #ifdef CSS_UI_INTERNAL_TEMPLATES
 template <typename T>
-inline bool CommitScalarInputTextEdit(UIInput<T>& input) {
-    static_assert(
-        std::is_arithmetic_v<T>,
-        "CommitScalarInputTextEdit requires a numeric input"
-    );
-
-    const bool blank = std::all_of(
-        input.edit_buffer.begin(),input.edit_buffer.end(),
-        [](unsigned char c){ return std::isspace(c) != 0; }
-    );
-
-    // An emptied field commits as zero (clamped to the input's range).
-    // Anything else that fails to parse leaves the value untouched.
-    double result = 0.0;
-    if(!blank && !UIEvaluateInputExpression(input.edit_buffer,result)) {
-        return false;
-    }
-
-    const T old_value = input.value;
-    T next{};
-    if constexpr(std::is_integral_v<T>) {
-        // Expressions can produce fractions (20*0.5, 7/2): truncate toward zero.
-        const double truncated = std::trunc(result);
-        const double low  = static_cast<double>(std::numeric_limits<T>::lowest());
-        const double high = static_cast<double>(std::numeric_limits<T>::max());
-        next = static_cast<T>(std::clamp(truncated,low,high));
-    }
-    else {
-        next = static_cast<T>(result);
-    }
-    input.value = SnapInputValue(input,next);
-
-    const bool changed = input.value != old_value;
-    input.changed = input.changed || changed;
-    return changed;
-}
-
-template <typename T>
 inline void UpdateInput(UIInput<T>& input) {
     if(UpdateTriggerInput(input)) {
         return;
@@ -6517,11 +6620,20 @@ inline void UpdateInput(UIInput<T>& input) {
     Vector2 mouse = GetUIMousePosition();
 
     input.hovered = CheckCollisionPointRec(mouse,rect);
-    if(!input.focused) input.edit_buffer_active = false;
+    if(!input.focused && input.edit_buffer_active) {
+        EndUIInputTextEdit(input,true);
+        ClearUIInputInteraction(input);
+    }
 
     const bool supports_steps =input.input_type == InputType::Instant ||input.input_type == InputType::Slider ||input.input_type == InputType::Drag;
 
-    bool step_area_hovered =supports_steps? UpdateInputStepButtons(input): false;
+    if(supports_steps && input.show_step_buttons && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+       (CheckCollisionPointRec(mouse,GetInputIncrementRect(input,input.step_button_layout)) ||
+        CheckCollisionPointRec(mouse,GetInputDecrementRect(input,input.step_button_layout)))) {
+        EndUIInputTextEdit(input,true);
+        ClearUIInputInteraction(input);
+    }
+    bool step_area_hovered = supports_steps ? UpdateInputStepButtons(input) : false;
 
     bool value_hovered =!step_area_hovered &&CheckCollisionPointRec(mouse,value_rect);
 
@@ -6566,150 +6678,65 @@ inline void UpdateInput(UIInput<T>& input) {
 
         input.slider_handle_hovered =CheckCollisionPointRec(mouse,handle_hitbox);
     }
-    if(input.input_type == InputType::Instant && value_hovered) {
-        CSS_UI_REQUESTED_CURSOR=MOUSE_CURSOR_IBEAM;
-    }
-    else if(input.input_type == InputType::Slider &&(slider_hovered ||input.slider_handle_hovered)) {
-        CSS_UI_REQUESTED_CURSOR=MOUSE_CURSOR_POINTING_HAND;
-    }
-    else if(input.input_type == InputType::Drag &&value_hovered) {
-        CSS_UI_REQUESTED_CURSOR =
-            input.drag_text_editing
-                ? MOUSE_CURSOR_IBEAM
-                : MOUSE_CURSOR_RESIZE_EW;
-    }
+    const bool text_mode = input.input_type == InputType::Instant || input.input_type == InputType::Drag;
+    if(text_mode && value_hovered) CSS_UI_REQUESTED_CURSOR = MOUSE_CURSOR_IBEAM;
+    else if(input.input_type == InputType::Slider && (slider_hovered || input.slider_handle_hovered))
+        CSS_UI_REQUESTED_CURSOR = MOUSE_CURSOR_POINTING_HAND;
+
+    auto text_rectangle = [&]() {
+        Rectangle r = value_rect;
+        r.x += input.style.padding.left;
+        r.y += input.style.padding.top;
+        r.width = std::max(0.0f,r.width-input.style.padding.left-input.style.padding.right);
+        r.height = std::max(0.0f,r.height-input.style.padding.top-input.style.padding.bottom);
+        return r;
+    };
+
     if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-        const bool was_focused = input.focused;
-        const bool was_drag_text_editing = input.drag_text_editing;
-        const bool drag_double_click =
-            input.input_type == InputType::Drag &&
-            value_hovered &&
-            RegisterDragInputClick(input,mouse);
-
+        if(input.edit_buffer_active && !value_hovered) EndUIInputTextEdit(input,true);
         if(!step_area_hovered) {
-            input.focused =
-                value_hovered &&
-                (
-                    input.input_type == InputType::Instant ||
-                    input.input_type == InputType::Drag ||
-                    input.input_type == InputType::Slider
-                );
+            input.focused = value_hovered && (text_mode || input.input_type == InputType::Slider);
         }
+        input.dragging = false;
+        input.drag_gesture.Cancel();
+        input.text_mouse_selecting = false;
 
-        if(
-            was_focused &&
-            !input.focused &&
-            (
-                input.input_type == InputType::Instant ||
-                was_drag_text_editing
-            )
-        ) {
-            CommitScalarInputTextEdit(input);
-            input.edit_buffer.clear();
-            input.drag_text_editing = false;
-            input.drag_text_select_all = false;
-            input.last_drag_click_time = -1.0;
-        }
-
-        if(
-            input.input_type == InputType::Slider &&
-            (slider_hovered || input.slider_handle_hovered)
-        ) {
+        if(input.input_type == InputType::Slider && (slider_hovered || input.slider_handle_hovered)) {
             if(input.slider_click_to_set || input.slider_handle_hovered) {
                 input.dragging = true;
                 if(input.slider_click_to_set && slider_extent > 0.0f) {
-                    SetInputFromNormalized(
-                        input,
-                        GetSliderNormalizedFromPoint(input,slider_rect,mouse)
-                    );
+                    SetInputFromNormalized(input,GetSliderNormalizedFromPoint(input,slider_rect,mouse));
                 }
             }
         }
-
-        if(input.input_type == InputType::Drag && value_hovered) {
-            if(drag_double_click) {
-                input.drag_text_editing = true;
-                input.dragging = false;
-                input.focused = true;
-                input.edit_buffer = FormatInputValue(input.value);
-                input.edit_buffer_active = true;
-                UIInputSelectAllText(input,input.edit_buffer);
-                input.caret_frame_counter = 0;
+        if(value_hovered && text_mode) {
+            if(!input.edit_buffer_active) {
+                BeginUIInputTextEdit(input,input.edit_buffer,FormatInputValue(input.value));
             }
-            else if(!input.drag_text_editing) {
-                input.dragging = true;
-                input.drag_start_value = input.value;
-                input.drag_accumulator = 0.0f;
+            else {
+                UIInputSetCaretFromMouse(input,input.edit_buffer,text_rectangle(),input.style,mouse.x,
+                    IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT));
+                if(input.input_type == InputType::Instant) input.text_mouse_selecting = true;
             }
+            if(input.input_type == InputType::Drag) input.drag_gesture.Press(mouse.x);
         }
-
-        if(
-            value_hovered &&
-            (input.input_type == InputType::Instant || input.drag_text_editing)
-        ) {
-            // Pointer focus is applied before UpdateInput runs, so focused is
-            // already true on the first click. Seed the buffer from an explicit
-            // flag, never from emptiness: an empty buffer can be the user's edit.
-            const bool seeding = !input.edit_buffer_active;
-            if(seeding) {
-                input.edit_buffer = FormatInputValue(input.value);
-                input.edit_buffer_active = true;
-            }
-            if(seeding && !drag_double_click) {
-                // First click into the field selects everything.
-                UIInputSelectAllText(input,input.edit_buffer);
-            }
-            else if(!drag_double_click) {
-                Rectangle text_rect = value_rect;
-                text_rect.x += input.style.padding.left;
-                text_rect.y += input.style.padding.top;
-                text_rect.width = std::max(
-                    0.0f,
-                    text_rect.width-input.style.padding.left-input.style.padding.right
-                );
-                text_rect.height = std::max(
-                    0.0f,
-                    text_rect.height-input.style.padding.top-input.style.padding.bottom
-                );
-                const bool extend =
-                    IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-                UIInputSetCaretFromMouse(
-                    input,input.edit_buffer,text_rect,input.style,mouse.x,extend
-                );
-                input.text_mouse_selecting = true;
-            }
-            input.caret_frame_counter = 0;
-        }
+        else if(!input.focused && !input.dragging) ClearUIInputInteraction(input);
+    }
+    else if(input.focused && text_mode && !input.edit_buffer_active &&
+            !input.dragging && !input.drag_focus_stepping) {
+        BeginUIInputTextEdit(input,input.edit_buffer,FormatInputValue(input.value));
     }
 
-    if(IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+    float drag_delta = 0.0f;
+    if(input.input_type == InputType::Drag) drag_delta = UpdateUIInputDragGesture(input,mouse.x);
+    if(!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
         input.dragging = false;
         input.text_mouse_selecting = false;
     }
+    if(input.text_mouse_selecting && input.focused && input.edit_buffer_active)
+        UIInputSetCaretFromMouse(input,input.edit_buffer,text_rectangle(),input.style,mouse.x,true);
 
-    if(
-        input.text_mouse_selecting &&
-        IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
-        input.focused &&
-        (input.input_type == InputType::Instant || input.drag_text_editing)
-    ) {
-        Rectangle text_rect = value_rect;
-        text_rect.x += input.style.padding.left;
-        text_rect.y += input.style.padding.top;
-        text_rect.width = std::max(
-            0.0f,
-            text_rect.width-input.style.padding.left-input.style.padding.right
-        );
-        text_rect.height = std::max(
-            0.0f,
-            text_rect.height-input.style.padding.top-input.style.padding.bottom
-        );
-        UIInputSetCaretFromMouse(
-            input,input.edit_buffer,text_rect,input.style,mouse.x,true
-        );
-    }
-
-    input.active = input.dragging;
+    input.active = input.dragging || input.drag_gesture.Pending();
 
     if(
         input.input_type == InputType::Slider &&
@@ -6745,7 +6772,7 @@ inline void UpdateInput(UIInput<T>& input) {
         }
 
         input.drag_accumulator +=
-            GetUIMouseDelta().x *
+            drag_delta *
             input.drag_speed *
             modifier;
 
@@ -6832,7 +6859,7 @@ inline void UpdateInput(UIInput<T>& input) {
                 input.drag_text_editing
             )
         ) &&
-        input.focused
+        input.focused && input.edit_buffer_active
     ) {
         input.caret_frame_counter++;
         UIInputHandleTextNavigation(input,input.edit_buffer);
@@ -6879,26 +6906,15 @@ inline void UpdateInput(UIInput<T>& input) {
         }
 
         if(IsKeyPressed(KEY_ENTER)) {
-            CommitScalarInputTextEdit(input);
+            EndUIInputTextEdit(input,true);
             input.submitted = true;
-            input.focused = false;
-            input.drag_text_editing = false;
-            input.drag_text_select_all = false;
-            input.text_mouse_selecting = false;
-            UIInputCollapseTextSelection(input,0);
-            input.last_drag_click_time = -1.0;
-            input.edit_buffer.clear();
+            ClearUIInputInteraction(input);
+        }
+        else if(IsKeyPressed(KEY_ESCAPE)) {
+            EndUIInputTextEdit(input,false);
+            ClearUIInputInteraction(input);
         }
 
-        if(IsKeyPressed(KEY_ESCAPE)) {
-            input.focused = false;
-            input.drag_text_editing = false;
-            input.drag_text_select_all = false;
-            input.text_mouse_selecting = false;
-            UIInputCollapseTextSelection(input,0);
-            input.last_drag_click_time = -1.0;
-            input.edit_buffer.clear();
-        }
     }
 }
 
@@ -7531,8 +7547,8 @@ inline Vector2 DrawScalarInputLabelValue(
     const std::string& value_text,
     const ComputedStyle& draw_style
 ) {
-    Font value_font = ResolveUIFont(draw_style.font);
-    Vector2 value_size = MeasureTextCached(
+    Font value_font = ResolveUIFont(draw_style.font,draw_style.font_weight);
+    Vector2 value_size = MeasureInputTextCached(
         value_font,
         value_text.c_str(),
         draw_style.font_size,
@@ -7601,7 +7617,7 @@ inline Vector2 DrawScalarInputLabelValue(
         return value_position;
     }
 
-    Font label_font = ResolveUIFont(label_style.font);
+    Font label_font = ResolveUIFont(label_style.font,label_style.font_weight);
     Vector2 label_text_size = MeasureTextCached(
         label_font,
         input.text.c_str(),
@@ -7726,8 +7742,8 @@ inline void DrawInputComponentText(
     bool component_hovered,
     bool component_active
 ) {
-    Font value_font = ResolveUIFont(draw_style.font);
-    Vector2 value_size = MeasureTextCached(
+    Font value_font = ResolveUIFont(draw_style.font,draw_style.font_weight);
+    Vector2 value_size = MeasureInputTextCached(
         value_font,
         value_text.c_str(),
         draw_style.font_size,
@@ -7795,7 +7811,7 @@ inline void DrawInputComponentText(
         return;
     }
 
-    Font label_font = ResolveUIFont(label_style.font);
+    Font label_font = ResolveUIFont(label_style.font,label_style.font_weight);
     Vector2 label_text_size = MeasureTextCached(
         label_font,
         label_text.c_str(),
@@ -7940,7 +7956,7 @@ inline void DrawTriggerInput(
         )
     };
 
-    Font font = ResolveUIFont(draw_style.font);
+    Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
     Vector2 text_size = MeasureTextCached(
         font,
         input.text.c_str(),
@@ -8048,7 +8064,7 @@ inline void DrawInputStepButtons(
                 ApplyStyleOpacity(style.border_color,style.opacity),6
             );
 
-            Font font = ResolveUIFont(style.font);
+            Font font = ResolveUIFont(style.font,style.font_weight);
 
             Vector2 text_size = MeasureTextCached(
                 font,
@@ -8237,7 +8253,7 @@ inline void DrawInput(
             ? input.edit_buffer
             : FormatInputValue(input.value);
 
-        Font font = ResolveUIFont(draw_style.font);
+        Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
         Vector2 text_size = MeasureTextCached(
             font,
             value_text.c_str(),
@@ -8259,8 +8275,7 @@ inline void DrawInput(
         );
 
         if(
-            input.input_type == InputType::Drag &&
-            !input.drag_text_editing
+            input.input_type == InputType::Drag && input.dragging
         ) {
             DrawHorizontalDragArrows(
                 content,
@@ -8696,10 +8711,7 @@ inline void DrawVectorInput(
 
         if(
             input.input_type == InputType::Drag &&
-            !(
-                input.drag_text_editing &&
-                input.active_component == index
-            )
+            input.dragging && input.active_component == index
         ) {
             DrawHorizontalDragArrows(
                 component_rect,
@@ -8796,6 +8808,9 @@ void UpdateUIFrame(
 struct UIFocusEntry {
     bool* focused = nullptr;
     UIElementBase* rect = nullptr;
+    void* blur_data = nullptr;
+    void (*commit_blur)(void*) = nullptr;
+    bool* edit_active = nullptr;
 };
 
 void CollectFocusableElements(

@@ -159,6 +159,27 @@ std::optional<CSSLength> ParseCSSFontSizeLength(
     return length;
 }
 
+// CSS font-weight: 1..1000 (fractions round), normal (400), bold (700), and the
+// relative keywords bolder/lighter (returned as sentinels, resolved against the
+// inherited weight at style-computation time).
+std::optional<int> ParseCSSFontWeight(
+    std::string value
+) {
+    value = LowerCSS(TrimCSS(value));
+    if(value == "normal") return UI_FONT_WEIGHT_NORMAL;
+    if(value == "bold") return UI_FONT_WEIGHT_BOLD;
+    if(value == "bolder") return UI_FONT_WEIGHT_RELATIVE_BOLDER;
+    if(value == "lighter") return UI_FONT_WEIGHT_RELATIVE_LIGHTER;
+
+    const auto number = ParseStrictCSSFloat(value);
+    if(!number.has_value()) return std::nullopt;
+    if(*number < static_cast<float>(UI_FONT_WEIGHT_MIN) ||
+       *number > static_cast<float>(UI_FONT_WEIGHT_MAX)) {
+        return std::nullopt; // out of range declarations are ignored, as in CSS
+    }
+    return static_cast<int>(std::lround(*number));
+}
+
 std::optional<float> ParseCSSOpacity(
     std::string value
 ) {
@@ -856,6 +877,12 @@ std::optional<PropertyValueType> ParsePropertyValue(
     if(property == PropertyType::FontSize) {
         auto size = ParseCSSFontSizeLength(raw);
         if(size.has_value()) return PropertyValueType(*size);
+        return std::nullopt;
+    }
+
+    if(property == PropertyType::FontWeight) {
+        const auto weight = ParseCSSFontWeight(value);
+        if(weight.has_value()) return PropertyValueType(*weight);
         return std::nullopt;
     }
 
@@ -1983,13 +2010,38 @@ bool AppendFontShorthand(
     std::vector<Declaration>& declarations,
     const std::string& raw
 ) {
-    const std::string value = TrimCSS(raw);
+    std::string value = TrimCSS(raw);
     if(value.empty()) return false;
 
-    // RUI currently owns font-size and font-family, but not browser font-style,
-    // font-weight, font-variant, line-height or font-stretch. Keep the shorthand
-    // intentionally exact to the subset RUI can render:
+    // RUI owns font-weight, font-size and font-family, but not browser
+    // font-style, font-variant, line-height or font-stretch. The shorthand is
+    // intentionally exact to the subset RUI can render, with an optional
+    // leading weight:
     //     font: 1.1em Inter, Arial, default;
+    //     font: bold 1.1em Inter;
+    //     font: 600 14px Inter;
+    std::optional<int> shorthand_weight;
+    {
+        std::size_t first_end = 0;
+        while(first_end < value.size() &&
+              !std::isspace(static_cast<unsigned char>(value[first_end]))) {
+            ++first_end;
+        }
+        if(first_end < value.size()) {
+            const std::string first = LowerCSS(value.substr(0,first_end));
+            const bool is_weight_keyword = first == "normal" || first == "bold" ||
+                                           first == "bolder" || first == "lighter";
+            const bool is_weight_number =
+                !first.empty() &&
+                std::all_of(first.begin(),first.end(),[](unsigned char c){ return std::isdigit(c); });
+            if(is_weight_keyword || is_weight_number) {
+                shorthand_weight = ParseCSSFontWeight(first);
+                if(!shorthand_weight.has_value()) return false;
+                value = TrimCSS(value.substr(first_end));
+            }
+        }
+    }
+
     std::size_t split = 0;
     while(split < value.size() &&
           !std::isspace(static_cast<unsigned char>(value[split]))) {
@@ -2007,6 +2059,11 @@ bool AppendFontShorthand(
 
     declarations.emplace_back(PropertyType::FontSize,PropertyValueType(*size));
     declarations.emplace_back(PropertyType::FontName,*family);
+    // Like CSS, the shorthand resets weight to normal when none is given.
+    declarations.emplace_back(
+        PropertyType::FontWeight,
+        PropertyValueType(shorthand_weight.value_or(UI_FONT_WEIGHT_NORMAL))
+    );
     return true;
 }
 

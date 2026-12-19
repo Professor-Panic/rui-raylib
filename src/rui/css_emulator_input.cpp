@@ -2,6 +2,35 @@
 #include "css_emulator.h"
 #undef CSS_UI_INTERNAL_TEMPLATES
 
+namespace {
+template <typename T>
+void CommitInputBlur(UIInput<T>& input) {
+    const bool had_edit = input.edit_buffer_active;
+    if(had_edit) {
+        ResetInputFrameState(input);
+        if(input.bound_value) input.value = *input.bound_value;
+        EndUIInputTextEdit(input,true);
+    }
+    ClearUIInputInteraction(input);
+    if(had_edit && input.changed) {
+        input.blur_changed_serial = CSS_UI_INPUT_UPDATE_SERIAL;
+        if(input.bound_value) *input.bound_value = input.value;
+        // No on_submit: a click elsewhere commits but does not execute
+        // Enter-specific actions (e.g. a dialog's confirmation).
+        if(input.on_change) input.on_change(input);
+    }
+}
+}
+
+void CommitUIInputOnBlur(UIInput<float>& input) { CommitInputBlur(input); }
+void CommitUIInputOnBlur(UIInput<int>& input) { CommitInputBlur(input); }
+void CommitUIInputOnBlur(UIInput<Vector2>& input) { CommitInputBlur(input); }
+void CommitUIInputOnBlur(UIInput<Vector3>& input) { CommitInputBlur(input); }
+void CommitUIInputOnBlur(UIInput<Vector4>& input) { CommitInputBlur(input); }
+void CommitUIInputOnBlur(UIInput<Color>& input) { CommitInputBlur(input); }
+void CommitUIInputOnBlur(UIInput<std::string>& input) { CommitInputBlur(input); }
+void CommitUIInputOnBlur(UIInput<bool>& input) { CommitInputBlur(input); }
+
 void UpdateInput(UIInput<float>& input) {
     UpdateInput<float>(input);
 }
@@ -356,7 +385,10 @@ bool CommitColorDragTextEdit(UIInput<Color>& input) {
 
     const unsigned char old_value = *component;
     try {
-        const int next = std::clamp(std::stoi(buffer),0,255);
+        std::size_t parsed = 0;
+        const int number = std::stoi(buffer,&parsed);
+        if(parsed != buffer.size()) return false;
+        const int next = std::clamp(number,0,255);
         *component = static_cast<unsigned char>(next);
     }
     catch(...) {
@@ -419,119 +451,45 @@ void UpdateInput(UIInput<Color>& input) {
                 3
             );
 
-            CSS_UI_REQUESTED_CURSOR =
-                input.drag_text_editing &&
-                input.active_component == hovered_component
-                    ? MOUSE_CURSOR_IBEAM
-                    : MOUSE_CURSOR_RESIZE_EW;
+            CSS_UI_REQUESTED_CURSOR = MOUSE_CURSOR_IBEAM;
         }
 
+        if(!input.focused && input.edit_buffer_active) {
+            EndUIInputTextEdit(input,true);
+            ClearUIInputInteraction(input);
+        }
+        auto begin_text = [&]() {
+            if(input.active_component < 0) input.active_component = 0;
+            const auto* component = GetColorComponent(input.value,input.active_component);
+            if(component) BeginUIInputTextEdit(input,input.component_buffers[input.active_component],
+                                              TextFormat("%d",static_cast<int>(*component)));
+        };
         if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-            const int previous_component = input.active_component;
-            const bool was_drag_text_editing = input.drag_text_editing;
-            const bool drag_double_click =
-                hovered_component >= 0 &&
-                RegisterDragInputClick(input,mouse,hovered_component);
-
-            if(
-                was_drag_text_editing &&
-                (hovered_component < 0 || hovered_component != previous_component)
-            ) {
-                CommitColorDragTextEdit(input);
-                input.drag_text_editing = false;
-                input.drag_text_select_all = false;
-            }
-
+            if(input.edit_buffer_active && hovered_component != input.active_component)
+                EndUIInputTextEdit(input,true);
             input.focused = hovered_component >= 0;
             input.dragging = false;
-
+            input.drag_gesture.Cancel();
             if(input.focused) {
                 input.active_component = hovered_component;
-                const unsigned char* component =
-                    GetColorComponent(input.value,input.active_component);
-                if(
-                    component != nullptr &&
-                    !(
-                        was_drag_text_editing &&
-                        hovered_component == previous_component
-                    )
-                ) {
-                    input.component_buffers[input.active_component] =
-                        TextFormat("%d",static_cast<int>(*component));
+                if(!input.edit_buffer_active) begin_text();
+                else {
+                    const Rectangle component_rect{content.x + component_width*input.active_component,
+                                                  content.y,component_width,content.height};
+                    UIInputSetCaretFromMouse(input,input.component_buffers[input.active_component],
+                        component_rect,input.style,mouse.x,
+                        IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT));
                 }
-
-                if(drag_double_click) {
-                    input.drag_text_editing = true;
-                    UIInputSelectAllText(
-                        input,
-                        input.component_buffers[input.active_component]
-                    );
-                    input.dragging = false;
-                    input.caret_frame_counter = 0;
-                }
-                else if(!input.drag_text_editing) {
-                    input.dragging = true;
-                    input.drag_start_value = input.value;
-                    input.drag_accumulator = 0.0f;
-                }
-
-                if(!drag_double_click && input.drag_text_editing) {
-                    Rectangle component_rect = {
-                        content.x + component_width*static_cast<float>(input.active_component),
-                        content.y,
-                        component_width,
-                        content.height
-                    };
-                    const bool extend =
-                        IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-                    UIInputSetCaretFromMouse(
-                        input,
-                        input.component_buffers[input.active_component],
-                        component_rect,
-                        input.style,
-                        mouse.x,
-                        extend
-                    );
-                    input.text_mouse_selecting = true;
-                }
+                input.drag_gesture.Press(mouse.x);
             }
-            else {
-                input.active_component = -1;
-                input.drag_text_editing = false;
-                input.drag_text_select_all = false;
-                input.last_drag_click_time = -1.0;
-            }
+            else ClearUIInputInteraction(input);
+        }
+        else if(input.focused && !input.edit_buffer_active && !input.dragging && !input.drag_focus_stepping) {
+            begin_text();
         }
 
-        if(IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
-            input.dragging = false;
-            input.text_mouse_selecting = false;
-        }
-
-        if(
-            input.text_mouse_selecting &&
-            IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
-            input.drag_text_editing &&
-            input.focused &&
-            input.active_component >= 0
-        ) {
-            Rectangle component_rect = {
-                content.x + component_width*static_cast<float>(input.active_component),
-                content.y,
-                component_width,
-                content.height
-            };
-            UIInputSetCaretFromMouse(
-                input,
-                input.component_buffers[input.active_component],
-                component_rect,
-                input.style,
-                mouse.x,
-                true
-            );
-        }
-
-        input.active = input.dragging;
+        const float drag_delta = UpdateUIInputDragGesture(input,mouse.x);
+        input.active = input.dragging || input.drag_gesture.Pending();
 
         if(
             !input.drag_text_editing &&
@@ -560,7 +518,7 @@ void UpdateInput(UIInput<Color>& input) {
                 );
 
             input.drag_accumulator +=
-                GetUIMouseDelta().x *
+                drag_delta *
                 speed *
                 modifier;
 
@@ -632,7 +590,7 @@ void UpdateInput(UIInput<Color>& input) {
         }
 
         if(
-            input.drag_text_editing &&
+            input.drag_text_editing && input.edit_buffer_active &&
             input.focused &&
             input.active_component >= 0
         ) {
@@ -662,27 +620,15 @@ void UpdateInput(UIInput<Color>& input) {
             }
 
             if(IsKeyPressed(KEY_ENTER)) {
-                CommitColorDragTextEdit(input);
+                EndUIInputTextEdit(input,true);
                 input.submitted = true;
-                input.focused = false;
-                input.drag_text_editing = false;
-                input.drag_text_select_all = false;
-                input.text_mouse_selecting = false;
-                UIInputCollapseTextSelection(input,0);
-                input.last_drag_click_time = -1.0;
-                input.active_component = -1;
-                buffer.clear();
+                ClearUIInputInteraction(input);
             }
             else if(IsKeyPressed(KEY_ESCAPE)) {
-                input.focused = false;
-                input.drag_text_editing = false;
-                input.drag_text_select_all = false;
-                input.text_mouse_selecting = false;
-                UIInputCollapseTextSelection(input,0);
-                input.last_drag_click_time = -1.0;
-                input.active_component = -1;
-                buffer.clear();
+                EndUIInputTextEdit(input,false);
+                ClearUIInputInteraction(input);
             }
+
         }
 
         input.changed =
@@ -791,13 +737,20 @@ void UpdateInput(UIInput<Color>& input) {
     }
 
     if(!input.picker_open) {
-        // Popup closed – reset embedded hex editor state.
+        // Clicking the picker close button or outside the popup is also a
+        // blur of its embedded hex field. Commit a valid color before closing.
         if(input.hex_input) {
-            input.hex_input->focused = false;
-            input.hex_input->edit_buffer.clear();
-            input.hex_input->text_mouse_selecting = false;
-            UIInputCollapseTextSelection(*input.hex_input, 0);
+            auto& hex = *input.hex_input;
+            if(hex.edit_buffer_active && !IsKeyPressed(KEY_ESCAPE)) {
+                EndUIInputTextEdit(hex,true);
+                Color parsed{};
+                if(TryParseColorHex(hex.value,parsed)) input.value = parsed;
+            }
+            else EndUIInputTextEdit(hex,false);
+            ClearUIInputInteraction(hex);
         }
+        input.changed = input.changed || input.value.r != previous.r ||
+            input.value.g != previous.g || input.value.b != previous.b || input.value.a != previous.a;
         input.active = false;
         return;
     }
@@ -818,7 +771,7 @@ void UpdateInput(UIInput<Color>& input) {
 
         // Size the box to fit "#RRGGBBAA" in the resolved font/size,
         // plus padding — rather than stretching to fill the popup.
-        const Font hex_font = ResolveUIFont(input.hex_input->style.font);
+        const Font hex_font = ResolveUIFont(input.hex_input->style.font,input.hex_input->style.font_weight);
         const float hex_font_size = input.hex_input->style.font_size;   // verify this matches your ComputedStyle field name
         const float hex_char_spacing = 1.0f;                            // match spacing used elsewhere by DrawTextEx
 
@@ -992,171 +945,99 @@ void UpdateInput(UIInput<Color>& input) {
         input.value.a != previous.a;
 }
 void UpdateInput(UIInput<std::string>& input) {
-    if(UpdateTriggerInput(input)) {
-        return;
-    }
-
+    if(UpdateTriggerInput(input)) return;
     ResetInputFrameState(input);
 
-    Rectangle rect = input.rect.transform;
-    Vector2 mouse = GetUIMousePosition();
+    const Rectangle rect = input.rect.transform;
+    const Vector2 mouse = GetUIMousePosition();
+    input.hovered = CheckCollisionPointRec(mouse,rect);
+    if(input.hovered) CSS_UI_REQUESTED_CURSOR = MOUSE_CURSOR_IBEAM;
 
-    input.hovered =CheckCollisionPointRec(mouse,rect);
-
-    if(input.hovered) {
-        CSS_UI_REQUESTED_CURSOR=(MOUSE_CURSOR_IBEAM);
+    if(!input.focused && input.edit_buffer_active) {
+        EndUIInputTextEdit(input,true);
+        ClearUIInputInteraction(input);
     }
-
-    // Focus can already have been granted before this function runs (pointer
-    // focus on press, Tab navigation), in which case the false->true edge is
-    // never seen here and the edit buffer would stay empty. A focused field
-    // whose buffer was never filled counts as "just focused".
-    bool just_focused = false;
-    if(input.focused && input.edit_buffer.empty() && !input.value.empty()) {
-        input.edit_buffer = input.value;
-        UIInputSelectAllText(input,input.edit_buffer);
-        input.caret_frame_counter = 0;
-        just_focused = true;
-    }
+    auto text_rectangle = [&]() {
+        Rectangle r = rect;
+        r.x += input.style.padding.left;
+        r.y += input.style.padding.top;
+        r.width = std::max(0.0f,r.width-input.style.padding.left-input.style.padding.right);
+        r.height = std::max(0.0f,r.height-input.style.padding.top-input.style.padding.bottom);
+        return r;
+    };
 
     if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-        bool was_focused = input.focused && !just_focused;
-        input.focused = input.hovered;
-        if(input.focused && !was_focused) {
-            // First click: select everything. The caret is placed by the next click.
-            input.edit_buffer = input.value;
-            UIInputSelectAllText(input,input.edit_buffer);
-            input.caret_frame_counter = 0;
-            just_focused = true;
+        if(!input.hovered) {
+            EndUIInputTextEdit(input,true);
+            ClearUIInputInteraction(input);
         }
-
-        if(input.focused && !just_focused) {
-            Rectangle text_rect = input.rect.transform;
-            text_rect.x += input.style.padding.left;
-            text_rect.y += input.style.padding.top;
-            text_rect.width = std::max(
-                0.0f,
-                text_rect.width-input.style.padding.left-input.style.padding.right
-            );
-            text_rect.height = std::max(
-                0.0f,
-                text_rect.height-input.style.padding.top-input.style.padding.bottom
-            );
-            const bool extend = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-            UIInputSetCaretFromMouse(
-                input,input.edit_buffer,text_rect,input.style,mouse.x,extend
-            );
-            input.text_mouse_selecting = true;
-        }
-
-        if(was_focused && !input.focused) {
-            input.value = input.edit_buffer;
-            input.edit_buffer.clear();
-            input.text_mouse_selecting = false;
-            UIInputCollapseTextSelection(input,0);
+        else {
+            input.focused = true;
+            if(!input.edit_buffer_active)
+                BeginUIInputTextEdit(input,input.edit_buffer,input.value);
+            else {
+                UIInputSetCaretFromMouse(input,input.edit_buffer,text_rectangle(),input.style,mouse.x,
+                    IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT));
+                input.text_mouse_selecting = true;
+            }
         }
     }
-
-    if(IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
-        input.text_mouse_selecting = false;
+    else if(input.focused && !input.edit_buffer_active) {
+        BeginUIInputTextEdit(input,input.edit_buffer,input.value);
     }
-
-    if(input.text_mouse_selecting && IsMouseButtonDown(MOUSE_BUTTON_LEFT) && input.focused) {
-        Rectangle text_rect = input.rect.transform;
-        text_rect.x += input.style.padding.left;
-        text_rect.y += input.style.padding.top;
-        text_rect.width = std::max(
-            0.0f,
-            text_rect.width-input.style.padding.left-input.style.padding.right
-        );
-        text_rect.height = std::max(
-            0.0f,
-            text_rect.height-input.style.padding.top-input.style.padding.bottom
-        );
-        UIInputSetCaretFromMouse(
-            input,input.edit_buffer,text_rect,input.style,mouse.x,true
-        );
-    }
+    if(!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) input.text_mouse_selecting = false;
+    if(input.text_mouse_selecting && input.focused && input.edit_buffer_active)
+        UIInputSetCaretFromMouse(input,input.edit_buffer,text_rectangle(),input.style,mouse.x,true);
 
     input.active = input.focused;
-
-    if(!input.focused) {
-        // Focus can be taken away elsewhere (pointer focus, Tab). Drop the stale
-        // buffer so the next focus re-reads the current value.
-        input.edit_buffer.clear();
-        return;
-    }
+    if(!input.focused || !input.edit_buffer_active) return;
 
     input.caret_frame_counter++;
     UIInputHandleTextNavigation(input,input.edit_buffer);
-
+    const std::string before = input.edit_buffer;
     int character = GetCharPressed();
-
     while(character > 0) {
-        if(
-            character >= 32 &&
-            character <= 125 &&
-            (UIInputHasTextSelection(input) || input.edit_buffer.size() < input.max_characters)
-        ) {
+        if(character >= 32 && character <= 125 &&
+           (UIInputHasTextSelection(input) || input.edit_buffer.size() < input.max_characters))
             UIInputInsertTextCharacter(input,input.edit_buffer,static_cast<char>(character));
-            input.value = input.edit_buffer;
-            input.changed = true;
-        }
-
         character = GetCharPressed();
     }
+    if(UIKeyPressedOrRepeat(KEY_BACKSPACE)) UIInputBackspaceText(input,input.edit_buffer);
+    if(UIKeyPressedOrRepeat(KEY_DELETE)) UIInputDeleteText(input,input.edit_buffer);
 
-    if(UIKeyPressedOrRepeat(KEY_BACKSPACE)) {
-        const std::string before = input.edit_buffer;
-        UIInputBackspaceText(input,input.edit_buffer);
-        if(input.edit_buffer != before) {
-            input.value = input.edit_buffer;
-            input.changed = true;
-        }
+    if(IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) {
+        if(IsKeyPressed(KEY_C)) UIInputCopyTextSelection(input,input.edit_buffer);
+        if(IsKeyPressed(KEY_V)) UIInputPasteText(input,input.edit_buffer);
     }
-
-    if(UIKeyPressedOrRepeat(KEY_DELETE)) {
-        const std::string before = input.edit_buffer;
-        UIInputDeleteText(input,input.edit_buffer);
-        if(input.edit_buffer != before) {
-            input.value = input.edit_buffer;
-            input.changed = true;
-        }
-    }
-    if(IsKeyPressed(KEY_TAB)) {
-        input.focused = false;
-        input.text_mouse_selecting = false;
-        input.edit_buffer.clear();
-        UIInputCollapseTextSelection(input,0);
-    }
-    if(IsKeyDown(KEY_LEFT_CONTROL)||IsKeyDown(KEY_RIGHT_CONTROL)) {
-        if(IsKeyPressed(KEY_C)) {
-            UIInputCopyTextSelection(input,input.edit_buffer);
-        }
-        if(IsKeyPressed(KEY_V)) {
-            UIInputPasteText(input,input.edit_buffer);
-        }
-    }
-
-    if(IsKeyPressed(KEY_ENTER)) {
+    // Retain existing string semantics: typing/pasting updates the binding
+    // live. Do not infer an uninitialized buffer from emptiness.
+    if(input.edit_buffer != before && input.edit_buffer != input.value) {
         input.value = input.edit_buffer;
-        input.submitted = true;
-        input.focused = false;
-        input.text_mouse_selecting = false;
-        input.edit_buffer.clear();
-        UIInputCollapseTextSelection(input,0);
+        input.changed = true;
     }
-
-    if(IsKeyPressed(KEY_ESCAPE)) {
-        input.focused = false;
-        input.text_mouse_selecting = false;
-        input.edit_buffer.clear();
-        UIInputCollapseTextSelection(input,0);
+    if(IsKeyPressed(KEY_ENTER)) {
+        EndUIInputTextEdit(input,true);
+        input.submitted = true;
+        ClearUIInputInteraction(input);
+    }
+    else if(IsKeyPressed(KEY_ESCAPE)) {
+        EndUIInputTextEdit(input,false);
+        ClearUIInputInteraction(input);
     }
 }
 
 void UpdateSelectable(UISelectable& selectable) {
     selectable.clicked = false;
+    // A click anywhere else drops keyboard focus, including clicks in another
+    // scroll panel (where this widget is passed in as disabled). Otherwise
+    // Enter/Space pressed later re-activates a previously clicked item.
+    if(
+        IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+        (selectable.disabled ||
+         !CheckCollisionPointRec(GetUIMousePosition(),selectable.rect.transform))
+    ) {
+        selectable.focused = false;
+    }
     if(selectable.disabled) {
         selectable.hovered = false;
         selectable.active = false;
@@ -1185,6 +1066,7 @@ void UpdateSelectable(UISelectable& selectable) {
     }
     if(
         selectable.focused &&
+        !CSS_UI_KEYBOARD_INPUT_CONSUMED &&
         (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))
     ) {
         selectable.clicked = true;
@@ -1212,6 +1094,7 @@ void UpdateComboBox(UIComboBox& combo) {
     combo.hovered_index = -1;
 
     if(combo.disabled) {
+        if(IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) combo.focused = false;
         combo.hovered = false;
         combo.active = false;
         combo.pressed_inside = false;
@@ -1234,6 +1117,9 @@ void UpdateComboBox(UIComboBox& combo) {
     combo.hovered = CheckCollisionPointRec(mouse,combo.rect.transform);
     const bool was_open = combo.open;
     bool opened_this_frame = false;
+    if(!combo.hovered && !combo.open && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        combo.focused = false;
+    }
 
     // Mouse activation is press-armed/release-committed. Consume both halves of
     // the click so opening/closing a ComboBox cannot also activate a sibling,
@@ -1265,7 +1151,7 @@ void UpdateComboBox(UIComboBox& combo) {
     // Keyboard ownership is handled before the closed fast-path. The old order
     // returned early here, which meant Enter/Space could close an open combo but
     // could not reliably open a closed one.
-    if(combo.focused && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))) {
+    if(combo.focused && !CSS_UI_KEYBOARD_INPUT_CONSUMED && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))) {
         combo.open = !combo.open;
         opened_this_frame = combo.open;
         combo.pressed_inside = false;
@@ -1612,7 +1498,7 @@ void UpdateButton(UIButton& button) {
         button.active = false;
     }
 
-    if(button.focused &&(IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))) {
+    if(button.focused && !CSS_UI_KEYBOARD_INPUT_CONSUMED && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))) {
         button.clicked = true;
         button.pressed = true;
         button.released = true;

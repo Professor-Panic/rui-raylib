@@ -126,9 +126,13 @@ void PreserveUIElementState(
                 next.dragging = previous.dragging;
                 next.drag_start_value = previous.drag_start_value;
                 next.drag_accumulator = previous.drag_accumulator;
+                next.drag_gesture = previous.drag_gesture;
+                next.drag_focus_stepping = previous.drag_focus_stepping;
                 next.pressed_inside = previous.pressed_inside;
                 next.edit_buffer = previous.edit_buffer;
                 next.edit_buffer_active = previous.edit_buffer_active;
+                next.edit_initial_text = previous.edit_initial_text;
+                next.blur_changed_serial = previous.blur_changed_serial;
                 next.component_buffers = previous.component_buffers;
                 next.active_component = previous.active_component;
                 next.caret_frame_counter = previous.caret_frame_counter;
@@ -202,6 +206,10 @@ void ReconcileUI(
     const UIReconcileOptions& options
 ) {
     PreserveUIElementBase(rebuilt.rect,destination.rect,options);
+    // Keep last frame's measured rectangle. A fresh container has a default size,
+    // so the first layout pass after a rebuild would under-measure auto-height
+    // children and clamp the parent's scroll offset back towards the top.
+    if(!destination.elements.empty()) rebuilt.rect.transform = destination.rect.transform;
     rebuilt.scroll = destination.scroll;
     rebuilt.maximum_scroll = destination.maximum_scroll;                // new
     rebuilt.last_maximum_scroll_y = destination.last_maximum_scroll_y;  // new

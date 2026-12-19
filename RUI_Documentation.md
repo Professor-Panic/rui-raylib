@@ -607,3 +607,160 @@ app.Draw();
 ---
 
 **Implementation note:** this guide is intended as a practical developer reference, not a claim of full web-standard CSS/XML compatibility. When you need the exact behavior/default for a specialized control, verify it in the supplied source, especially `src/rui/ui_markup.cpp`, `include/component_registry.h`, and `src/rui/css_parser.cpp`.
+
+## Animated scalar positions and custom component drag sessions
+
+Include `rui.h` or `rui/anim.h` for the header-only animation primitives (C++17).
+They are independent of styling, layout and drag/drop.
+
+```cpp
+rui::AnimatedFloat position(0.0f);
+position.Set(5.0f);                // changes target, not the current value
+position.Update(GetFrameTime()); // once per frame
+float current = position.Value();
+position.SnapTo(2.0f);            // set both current and target
+```
+
+For a retained list, keep `rui::AnimatedFloatMap<int> slots` as component state.
+For every visible stable row ID, call `slots.SetTarget(id, previewIndex)`, then
+`slots.Update(GetFrameTime())` once per update pass and
+`slots.Prune(visibleIds)`. Draw rows at `slots.Value(id) * rowHeight`.
+New IDs snap to their initial slot. Use the real row order for hit testing;
+do not change the data model until the drop is accepted. If markup replaces a
+custom component, retain its map in external persistent state or copy it in
+`ReconcileFrom`. A dropped/hidden row is pruned and will snap when reintroduced.
+
+### Custom drag sessions
+
+`rui::Context` owns a committed left-button drag. Components may keep a
+reference to their context, or call `rui::Context::UpdatingContext()` during
+the root update pass (returns null outside it). The session payload is a typed
+`UIXValue` and the component ID is an application-assigned stable logical ID.
+
+```cpp
+// In the source component after the press/movement threshold:
+if (auto* ctx = rui::Context::UpdatingContext())
+    ctx->BeginDrag("scene-part", UIXValue(partId), partName, 1);
+
+// In an eligible hovered drop target's UpdateContent, on each frame:
+if (auto* ctx = rui::Context::UpdatingContext()) {
+    if (const auto* drag = ctx->CurrentDrag()) {
+        if (hovered) {
+            const bool accepts = drag->payloadType == "scene-part";
+            ctx->SetHoverAccepts(accepts);
+            if (accepts && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
+                const UIXValue payload = drag->payload; // copy before ending
+                ctx->EndDrag();
+                // Apply the accepted payload to the application's model.
+            }
+        }
+    }
+}
+```
+
+The source owns the press threshold, not the committed drag. BeginDrag ignores
+an already active session, active legacy drag, Escape, an unfocused window,
+or a left button that is no longer held. CurrentDrag returns null when idle.
+Targets must report acceptance only when actually hovered and eligible
+(not disabled or covered), including payload-specific validation. The last
+eligible report wins if targets overlap; prefer one topmost target.
+Acceptance is reset to false at the start of each Context::Update.
+The release frame remains available to targets until the root update finishes;
+unhandled releases, Escape and focus loss terminate the session automatically.
+Call CancelDrag explicitly for document replacement or application-specific
+cancellation. Context::Draw draws a text-only ghost after the UI and overlays,
+with + for accepted and x for rejected. Context::HasPointerCapture and
+WantsMouse include the session and its final release/cancel frame; hosts can
+also use DragCapturedThisFrame to avoid forwarding the same input to a viewport.
+
+These are custom component sessions; existing RXML dragType/dropTypes bindings
+are unchanged and continue to use their legacy UIDragDropContext. Do not start
+both kinds of drag for the same press. Custom session targets do not automatically
+interoperate with legacy RXML drop bindings.
+
+### Headless regression tests
+
+From the RUI root (no raylib required for these two tests):
+
+```sh
+c++ -std=c++17 -Iinclude tests/animated_float_test.cpp -o anim_test
+./anim_test
+c++ -std=c++17 -Iinclude tests/drag_session_state_test.cpp -o drag_test
+./drag_test
+```
+
+The second test runs the exact input-independent state machine used by Context.
+The graphical ghost and real input routing need a Raylib-enabled host such as
+the accompanying TVox editor integration.
+
+## Text edit commits and click-to-edit drag inputs
+
+A numeric input commits an active text buffer when the user presses Enter,
+clicks another control or empty space, or moves focus with enabled RUI Tab
+navigation. The focus router commits before routing the new target's input,
+including when the old field is in a clipped panel or a tab being left.
+The existing range, step and expression rules apply. Invalid numeric
+expressions retain the previous value; an empty numeric field uses the
+existing zero/clamp behavior (empty RGBA components retain their old value).
+An untouched rounded number does not quantize its underlying value.
+
+A successful value change updates direct C++ or RXML bindings and emits
+`onChange`. `onSubmit` remains an explicit Enter event, so moving focus
+does not unexpectedly trigger a dialog submission or action. String inputs
+continue to update their values live, including pasted or emptied text.
+Escape discards uncommitted numeric text.
+
+For `InputType::Drag` scalar, vector and RGBA numeric inputs:
+
+- Hovering or clicking displays the normal text I-beam.
+- Clicking once enters text mode and selects the current numeric token.
+  Clicking within an existing text edit places the caret.
+- Holding the same left-button press and moving at least four horizontal
+  UI-coordinate pixels starts a numeric scrub. Only then is the horizontal
+  resize cursor and the field's pair of drag arrows shown.
+- Releasing without crossing the threshold keeps the field editable;
+  releasing a scrub keeps its final value. Dragging after typing uses the
+  committed typed value as the start.
+- Existing dragSpeed, Shift fine adjustment, Ctrl coarse adjustment, stepping
+  and limits still apply. Text selection by keyboard remains available in
+  drag fields; horizontal mouse-drag gestures adjust the number instead.
+
+No double click is required and no RXML configuration changes are necessary.
+Rebuild all RUI source files and clients using the updated headers.
+
+### Input regression checks
+
+Headless helper tests (run from this archive's root):
+
+```sh
+c++ -std=c++17 -Iinclude tests/input_gesture_test.cpp -o gesture_test
+./gesture_test
+c++ -std=c++17 -Iinclude tests/input_focus_transfer_test.cpp -o focus_test
+./focus_test
+```
+
+These test the same gesture threshold and focus-transfer helper used by RUI.
+For additional coverage, compile and link `tests/input_blur_commit_test.cpp`
+against the normal RUI and Raylib libraries. It directly checks the production
+commit routines, C++ bindings, callbacks, expression handling, vector/RGBA
+components, precision and empty strings.
+
+Manual graphical checks:
+1. Single-click instant and drag floats/ints, type a replacement, then click
+   another input, an empty panel, a button and a tab. The new value must persist
+   and the change event must occur once. Enter must still submit and Escape must
+   discard an uncommitted numeric edit.
+2. Repeat with Vector2, Vector3, Vector4 and RGBA fields. Click a different
+   component of the same input; the previous component must commit.
+3. Press and release a drag field without movement; type normally. Repeat with
+   slight pointer jitter below the threshold. Verify neither action changes
+   the value before typing.
+4. Click and hold, move horizontally in each direction, and verify the
+   resize cursor and drag arrows appear only once the drag begins. Drag outside
+   the field, then release; verify the cursor returns to its normal state.
+5. Enter a string, erase it completely, paste text, click away, and refocus.
+   Confirm the old value does not reappear. Check the color picker's hex field
+   commits a valid color when closed by clicking outside.
+6. Switch between inputs using Tab/Shift+Tab (when RUI Tab navigation is
+   enabled), including strings and drag fields. Test focus transfer across
+   scroll-clipped panels.

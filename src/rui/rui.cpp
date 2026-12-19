@@ -492,6 +492,83 @@ bool RuiContainerHasMouseInterest(UIContainer& container) {
     return false;
 }
 
+bool RuiContainerHasFocusedEditableInput(UIContainer& container) {
+    if(container.style.display == DisplayType::None) return false;
+
+    for(UIElement& element : container.elements) {
+        const bool owns_edit_key = std::visit([&](auto& widget) -> bool {
+            using T = std::decay_t<decltype(widget)>;
+
+            if constexpr(IsUIInputV<T>) {
+                const bool text_editing_mode =
+                    widget.input_type == InputType::Instant ||
+                    (widget.input_type == InputType::Drag && widget.drag_text_editing);
+                return !widget.disabled &&
+                    (widget.picker_open || (widget.focused && text_editing_mode));
+            }
+            else if constexpr(IsUICustomElementPointerV<T>) {
+                if(!widget || widget->style.display == DisplayType::None) return false;
+
+                if(auto* text_box = dynamic_cast<UITextBox*>(widget.get())) {
+                    return text_box->editable && !text_box->disabled && text_box->focused;
+                }
+                if(auto* viewport = dynamic_cast<UIViewport*>(widget.get())) {
+                    return RuiContainerHasFocusedEditableInput(viewport->content);
+                }
+                if(auto* item = dynamic_cast<UIViewportItem*>(widget.get())) {
+                    return item->visible && item->interactive &&
+                        RuiContainerHasFocusedEditableInput(item->content);
+                }
+                if(auto* dock = dynamic_cast<UIDockSpace*>(widget.get())) {
+                    for(UIDockPanel& panel : dock->panels) {
+                        if(panel.open && RuiContainerHasFocusedEditableInput(panel.content)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            else if constexpr(std::is_same_v<T,std::shared_ptr<UIContainer>>) {
+                return widget && RuiContainerHasFocusedEditableInput(*widget);
+            }
+            else if constexpr(std::is_same_v<T,std::shared_ptr<UICollapsible>>) {
+                return widget && widget->open &&
+                    RuiContainerHasFocusedEditableInput(widget->content);
+            }
+            else if constexpr(std::is_same_v<T,std::shared_ptr<UITreeNode>>) {
+                return widget && widget->open &&
+                    RuiContainerHasFocusedEditableInput(widget->content);
+            }
+            else if constexpr(std::is_same_v<T,std::shared_ptr<UIMenu>>) {
+                return widget && widget->open &&
+                    RuiContainerHasFocusedEditableInput(widget->content);
+            }
+            else if constexpr(std::is_same_v<T,std::shared_ptr<UIPopup>>) {
+                return widget && widget->open &&
+                    RuiContainerHasFocusedEditableInput(widget->content);
+            }
+            else if constexpr(std::is_same_v<T,std::shared_ptr<UIWindow>>) {
+                return widget && widget->open && !widget->collapsed &&
+                    RuiContainerHasFocusedEditableInput(widget->content);
+            }
+            else if constexpr(std::is_same_v<T,std::shared_ptr<UITabBar>>) {
+                if(!widget) return false;
+                if(UITab* tab = widget->SelectedTab()) {
+                    return RuiContainerHasFocusedEditableInput(tab->content);
+                }
+                return false;
+            }
+            else {
+                return false;
+            }
+        },element);
+
+        if(owns_edit_key) return true;
+    }
+
+    return false;
+}
+
 bool RuiContainerWantsKeyboard(UIContainer& container) {
     if(container.style.display == DisplayType::None) return false;
 
@@ -500,11 +577,15 @@ bool RuiContainerWantsKeyboard(UIContainer& container) {
             using T = std::decay_t<decltype(widget)>;
 
             if constexpr(IsUIInputV<T>) {
-                // Sliders, triggers and checkboxes may retain focus after a click,
-                // but they do not own general keyboard input. Instant inputs are
-                // editable fields, so focused Instant inputs do own the keyboard.
-                return widget.picker_open ||
-                    (widget.focused && widget.input_type == InputType::Instant);
+                // Instant inputs are always text-editable. Drag inputs also own
+                // the keyboard while their single-click text editor is active.
+                // Other controls may retain focus for pointer/step interaction
+                // without capturing general text-entry keys.
+                const bool text_editing =
+                    widget.focused &&
+                    (widget.input_type == InputType::Instant ||
+                     (widget.input_type == InputType::Drag && widget.drag_text_editing));
+                return widget.picker_open || text_editing;
             }
             else if constexpr(std::is_same_v<T,UIComboBox>) {
                 // A closed combo can remain focused without blocking gameplay keys.
@@ -709,9 +790,48 @@ void Context::Rebuild() {
     rebuild_requested_ = false;
 }
 
+namespace {
+thread_local Context* updating_context = nullptr;
+struct ScopedUpdatingContext {
+    Context* previous;
+    explicit ScopedUpdatingContext(Context* context) : previous(updating_context) { updating_context = context; }
+    ~ScopedUpdatingContext() { updating_context = previous; }
+};
+}
+
+Context* Context::UpdatingContext() { return updating_context; }
+
+void Context::BeginDrag(std::string payloadType, UIXValue payload, std::string label, int sourceComponentId) {
+    if (CurrentDrag() || GetUIDragDropContext().Dragging() ||
+        !IsWindowFocused() || !IsMouseButtonDown(MOUSE_BUTTON_LEFT) || IsKeyPressed(KEY_ESCAPE)) return;
+    drag_state_.Begin({true, std::move(payloadType), std::move(payload), std::move(label), sourceComponentId});
+}
+
+void Context::EndDrag() { drag_state_.End(); }
+
+void Context::CancelDrag() { EndDrag(); }
+
 void Context::Update(const FrameOptions& options) {
+    ScopedUpdatingContext scope(this);
+    // Cancel before targets update; release is handled after all targets.
+    drag_state_.BeginFrame(IsKeyPressed(KEY_ESCAPE) || !IsWindowFocused());
     if(auto_rebuild || rebuild_requested_ || options.rebuild_markup ||
        runtime.RebuildRequested()) Rebuild();
+
+    // Inputs process Enter/Space while the widget tree is being updated. Some
+    // inputs clear their focused flag as part of committing, so capture ownership
+    // before that update; otherwise a stale focused button can receive the same
+    // key later in the traversal and activate (for example, the Open Scene button).
+    const bool edit_key_pressed =
+        IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE);
+    CSS_UI_KEYBOARD_INPUT_CONSUMED =
+        edit_key_pressed && RuiContainerHasFocusedEditableInput(ui.root);
+
+    // Let each Context opt into or out of RUI's normal Tab focus traversal.
+    // Restore the shared default after this frame so another Context is unaffected.
+    const bool previous_tab_focus_navigation = CSS_UI_TAB_FOCUS_NAVIGATION_ENABLED;
+    CSS_UI_TAB_FOCUS_NAVIGATION_ENABLED = options.tab_focus_navigation;
+
     UpdateUIFrame(
         ui.root,
         styles,
@@ -720,9 +840,12 @@ void Context::Update(const FrameOptions& options) {
         options.force_layout,
         options.detect_layout_mutations
     );
+
+    CSS_UI_TAB_FOCUS_NAVIGATION_ENABLED = previous_tab_focus_navigation;
     runtime.Update(ui.root);
     DispatchFocusEvents();
     DispatchKeyEvents();
+    drag_state_.FinishFrame(IsMouseButtonDown(MOUSE_BUTTON_LEFT),IsMouseButtonReleased(MOUSE_BUTTON_LEFT));
 }
 
 void Context::DispatchKeyEvents() {
@@ -760,6 +883,27 @@ void Context::Draw() const {
         ui.fonts,
         styles
     );
+    if (const DragSession* drag = CurrentDrag()) {
+        const Vector2 mouse = GetUIMousePosition();
+        const Rectangle screen = CurrentUIVisibleLogicalScreenRect();
+        const Font font = GetFontDefault();
+        constexpr float fontSize = 15.0f;
+        const std::string label = (drag_state_.HoverAccepts() ? "+  " : "x  ") + drag->label;
+        const float width = std::min(screen.width, MeasureTextEx(font,label.c_str(),fontSize,1).x + 18.0f);
+        const float height = std::min(screen.height, 26.0f);
+        Rectangle tag{
+            std::clamp(mouse.x + 14.0f,screen.x,screen.x + screen.width - width),
+            std::clamp(mouse.y + 18.0f,screen.y,screen.y + screen.height - height),
+            width,height
+        };
+        DrawRectangleRounded(tag,0.22f,6,Color{31,34,42,240});
+        DrawRectangleRoundedLinesEx(tag,0.22f,6,1.0f,
+            drag_state_.HoverAccepts() ? Color{110,190,255,255} : Color{150,150,160,255});
+        BeginUIScissorMode(tag);
+        DrawTextEx(font,label.c_str(),{tag.x+9.0f,tag.y+5.0f},fontSize,1,
+            drag_state_.HoverAccepts() ? Color{245,245,250,255} : Color{180,180,190,255});
+        EndScissorMode();
+    }
 }
 
 bool Context::HasFocus() const {
@@ -771,7 +915,7 @@ bool Context::HasKeyboardFocus() const {
 }
 
 bool Context::HasPointerCapture() const {
-    return CSS_UI_POINTER_INPUT_CONSUMED ||
+    return DragCapturedThisFrame() || CSS_UI_POINTER_INPUT_CONSUMED ||
         GetUIDragDropContext().Dragging() ||
         RuiContainerHasPointerCapture(const_cast<UIContainer&>(ui.root));
 }

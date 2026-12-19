@@ -56,7 +56,7 @@ void DrawLabel(UILabel& label,const StyleSheet& style_sheet) {
         label.rect,draw_style,SelectorType::Label,style_sheet,UIGeneratedPseudoKind::Before
     );
 
-    Font font = ResolveUIFont(draw_style.font);
+    Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
     Vector2 text_size = MeasureTextCached(
         font,
         label.text.c_str(),
@@ -130,7 +130,7 @@ void DrawButton(
         button.rect,draw_style,SelectorType::Button,style_sheet,UIGeneratedPseudoKind::Before
     );
 
-    Font font = ResolveUIFont(draw_style.font);
+    Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
     Vector2 text_size = MeasureTextCached(
         font,
         button.text.c_str(),
@@ -323,9 +323,8 @@ void DrawStyledTextContent(
         std::max(0.0f,rectangle.width-style.padding.left-style.padding.right),
         std::max(0.0f,rectangle.height-style.padding.top-style.padding.bottom)
     };
-    Font font = ResolveUIFont(style.font);
+    Font font = ResolveUIFont(style.font,style.font_weight);
     Vector2 text_size = MeasureTextCached(font,text.c_str(),style.font_size,1.0f);
-    if(text.empty()) text_size.y = MeasureTextCached(font," ",style.font_size,1.0f).y;
     DrawUIText(
         font,
         text.c_str(),
@@ -1173,22 +1172,15 @@ void DrawInput(
         value_text = input.placeholder;
     }
 
-    Font font = ResolveUIFont(draw_style.font);
-    Vector2 text_size = MeasureTextCached(
+    Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
+    // An empty field must still use a real line height (a space's) so the
+    // caret starts at the same vertical position it will have once typed into.
+    Vector2 text_size = MeasureInputTextCached(
         font,
         value_text.c_str(),
         draw_style.font_size,
         1.0f
     );
-
-    // An empty string measures with a smaller height than any real line, which
-    // pushed the text and the blinking caret lower than they appear once there is
-    // text. Use a reference line height so empty and non-empty inputs line up.
-    if(value_text.empty()) {
-        text_size.y = MeasureTextCached(
-            font," ",draw_style.font_size,1.0f
-        ).y;
-    }
 
     float text_x = GetTextX(
         content,
@@ -1349,7 +1341,7 @@ void DrawInput(
         );
     }
 
-    Font font = ResolveUIFont(draw_style.font);
+    Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
     Vector2 text_size = MeasureTextCached(
         font,
         input.text.c_str(),
@@ -1623,7 +1615,7 @@ void DrawInput(
                 );
             }
 
-            if(!text_editing) {
+            if(input.dragging && input.active_component == index) {
                 DrawHorizontalDragArrows(
                     component_rect,
                     ApplyStyleOpacity(
@@ -1679,7 +1671,7 @@ void DrawInput(
         FormatColorHex(input.value);
 
     Font font =
-        ResolveUIFont(draw_style.font);
+        ResolveUIFont(draw_style.font,draw_style.font_weight);
 
     Vector2 text_size =
         MeasureTextCached(
@@ -1915,7 +1907,7 @@ void DrawColorPickerPopup(UIInput<Color>& input, const StyleSheet& style_sheet) 
     );
 
     const char* close_text = "X";
-    Font close_font = ResolveUIFont(draw_style.font);
+    Font close_font = ResolveUIFont(draw_style.font,draw_style.font_weight);
     Vector2 close_size = MeasureTextCached(close_font, close_text, 14.0f, 1.0f);
 
     DrawUIText(

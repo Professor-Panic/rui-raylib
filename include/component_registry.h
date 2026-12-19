@@ -1593,7 +1593,8 @@ inline std::vector<std::string> DiscoverRcssAllowedValues(PropertyType property)
         "left","right","top","bottom","both","horizontal","vertical","solid","dashed","dotted","true","false",
         "cover","contain","fill","repeat","no-repeat","normal","multiply","screen","overlay","darken","lighten",
         "ease","linear","ease-in","ease-out","ease-in-out","forwards","backwards","alternate","reverse","dense",
-        "pointer","text","move","default","nearest","bilinear","additive","alpha","open","closed"
+        "pointer","text","move","default","nearest","bilinear","additive","alpha","open","closed",
+        "bold","bolder","lighter"
     };
     std::vector<std::string> accepted;
     for(const char* token:candidates) if(ParsePropertyValue(property,token).has_value()) accepted.emplace_back(token);

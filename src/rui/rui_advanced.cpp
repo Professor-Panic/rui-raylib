@@ -254,7 +254,7 @@ void DrawDockNode(UIDockSpace& dock,const std::shared_ptr<UIDockNode>& node,cons
         DarkenColor(dock.style.background_color,0.08f)
     );
     float x = node->rectangle.x;
-    Font font = ResolveUIFont(dock.style.font);
+    Font font = ResolveUIFont(dock.style.font,dock.style.font_weight);
     for(std::size_t index=0; index<node->tabs.size(); ++index) {
         UIDockPanel* panel = dock.FindPanel(node->tabs[index]);
         if(panel == nullptr || !panel->open || panel->floating) continue;
@@ -691,7 +691,7 @@ UITextBox& UITextBox::OnSubmit(std::function<void(UITextBox&)> callback) { on_su
 void UITextBox::RebuildWrap(float available_width) {
     wrapped_lines.clear();
     const std::string& source = text.empty() ? placeholder : text;
-    Font font = ResolveUIFont(style.font);
+    Font font = ResolveUIFont(style.font,style.font_weight);
     const float width = std::max(1.0f,available_width);
     std::size_t global = 0;
     std::size_t line_start = 0;
@@ -830,7 +830,7 @@ std::size_t TextBoxCaretFromPoint(const UITextBox& box,Vector2 mouse) {
     ));
     line_index = std::clamp(line_index,0,static_cast<int>(box.wrapped_lines.size())-1);
     const UITextWrappedLine& line = box.wrapped_lines[static_cast<std::size_t>(line_index)];
-    Font font = ResolveUIFont(box.style.font);
+    Font font = ResolveUIFont(box.style.font,box.style.font_weight);
     const float local_x = mouse.x-content.x;
     if(local_x <= 0.0f) return line.first_character;
     float previous = 0.0f;
@@ -964,7 +964,7 @@ void UITextBox::Draw(const StyleSheet& style_sheet) {
         : ApplyStyleOpacity(draw_style.text_color,draw_style.opacity);
     const double now = GetTime();
     const std::size_t visible = VisibleCharacterCount(now);
-    Font font = ResolveUIFont(draw_style.font);
+    Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
     NormalizeTextBoxSelection(*this);
     float y = content.y-scroll_y;
     const float line_height = TextLineHeight(draw_style,line_spacing);
@@ -1185,7 +1185,7 @@ void UITable::Draw(const StyleSheet& style_sheet) {
     );
     draw_style = ResolveAnimatedStyle(rect,style_sheet,std::move(draw_style),"table");
     DrawBasicElementBox(rect.transform,draw_style);
-    Font font = ResolveUIFont(draw_style.font);
+    Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
     float x = rect.transform.x;
     for(std::size_t column_index=0; column_index<columns.size(); ++column_index) {
         const UITableColumn& column = columns[column_index];
@@ -1434,7 +1434,7 @@ void UIVirtualList::Update(bool inherited_disabled) {
             UpdatePointerFocus(content);
         }
 
-        if(focused_ && IsKeyPressed(KEY_TAB)) {
+        if(CSS_UI_TAB_FOCUS_NAVIGATION_ENABLED && focused_ && IsKeyPressed(KEY_TAB)) {
             AdvanceKeyboardFocus(content);
         }
 
@@ -1520,7 +1520,7 @@ void UIVirtualList::Draw(const StyleSheet& style_sheet) {
         return;
     }
 
-    Font font = ResolveUIFont(draw_style.font);
+    Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
     const UIVisibleRange range = VisibleItems();
     if(range.empty) return;
     for(std::size_t index=range.first; index<range.last; ++index) {
@@ -1851,7 +1851,7 @@ void UIDockSpace::Update(bool inherited_disabled) {
         for(std::size_t index=0; index<node.tabs.size(); ++index) {
             UIDockPanel* panel = FindPanel(node.tabs[index]);
             if(panel == nullptr || !panel->open || panel->floating) continue;
-            Font font = ResolveUIFont(style.font);
+            Font font = ResolveUIFont(style.font,style.font_weight);
             float width = std::max(70.0f,MeasureTextCached(font,panel->title.c_str(),style.font_size,1.0f).x+(panel->closable ? 42.0f : 24.0f));
             Rectangle tab = {x,node.rectangle.y,width,tab_height};
             if(CheckCollisionPointRec(mouse,tab) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
@@ -1996,7 +1996,7 @@ void UIDockSpace::Draw(const StyleSheet& style_sheet) {
             {panel.floating_rectangle.x,panel.floating_rectangle.y,panel.floating_rectangle.width,tab_height},
             DarkenColor(draw_style.background_color,0.08f)
         );
-        Font font = ResolveUIFont(draw_style.font);
+        Font font = ResolveUIFont(draw_style.font,draw_style.font_weight);
         DrawUIText(
             font,panel.title.c_str(),
             {panel.floating_rectangle.x+8.0f,panel.floating_rectangle.y+(tab_height-draw_style.font_size)*0.5f},

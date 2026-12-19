@@ -920,25 +920,85 @@ StyleSheet MakeDefaultUIStyleSheet() {
     return sheet;
 }
 
-void SetUIFontRegistry(const std::unordered_map<std::string,Font>& fonts) {
-    CSS_UI_ACTIVE_FONTS = &fonts;
+namespace {
+
+constexpr char UI_FONT_KEY_SEPARATOR = '\x1F';
+
+// family -> sorted weights, derived from the active registry. Rebuilt when the
+// registry pointer, its size, or the font generation changes.
+struct UIFontFamilyIndex {
+    const std::unordered_map<std::string,Font>* source = nullptr;
+    std::size_t source_size = 0;
+    unsigned generation = 0;
+    std::unordered_map<std::string,std::vector<int>> families;
+};
+
+unsigned g_font_generation = 1;
+UIFontFamilyIndex g_font_index;
+
+void SplitUIFontKey(const std::string& key,std::string& family,int& weight) {
+    const std::size_t sep = key.rfind(UI_FONT_KEY_SEPARATOR);
+    family = key;
+    weight = UI_FONT_WEIGHT_NORMAL;
+    if(sep == std::string::npos) return;
+    const std::string tail = key.substr(sep+1);
+    if(tail.empty() ||
+       !std::all_of(tail.begin(),tail.end(),[](unsigned char c){ return std::isdigit(c); })) {
+        return;
+    }
+    family = key.substr(0,sep);
+    weight = ClampUIFontWeight(std::atoi(tail.c_str()));
 }
 
-Font ResolveUIFont(const std::string& name) {
-    auto trim = [](std::string value) {
-        std::size_t first = 0;
-        std::size_t last = value.size();
-        while(first < last && std::isspace(static_cast<unsigned char>(value[first]))) ++first;
-        while(last > first && std::isspace(static_cast<unsigned char>(value[last-1]))) --last;
-        value = value.substr(first,last-first);
-        if(value.size() >= 2 &&
-           ((value.front() == '"' && value.back() == '"') ||
-            (value.front() == '\'' && value.back() == '\''))) {
-            value = value.substr(1,value.size()-2);
-        }
-        return value;
-    };
+void BuildUIFontIndex(
+    UIFontFamilyIndex& index,
+    const std::unordered_map<std::string,Font>& fonts
+) {
+    index.families.clear();
+    for(const auto& [key,font] : fonts) {
+        if(font.texture.id == 0) continue;
+        std::string family;
+        int weight = UI_FONT_WEIGHT_NORMAL;
+        SplitUIFontKey(key,family,weight);
+        index.families[family].push_back(weight);
+    }
+    for(auto& [family,weights] : index.families) {
+        std::sort(weights.begin(),weights.end());
+        weights.erase(std::unique(weights.begin(),weights.end()),weights.end());
+    }
+    index.source = &fonts;
+    index.source_size = fonts.size();
+    index.generation = g_font_generation;
+}
 
+const UIFontFamilyIndex& ActiveUIFontIndex() {
+    if(CSS_UI_ACTIVE_FONTS != nullptr &&
+       (g_font_index.source != CSS_UI_ACTIVE_FONTS ||
+        g_font_index.source_size != CSS_UI_ACTIVE_FONTS->size() ||
+        g_font_index.generation != g_font_generation)) {
+        BuildUIFontIndex(g_font_index,*CSS_UI_ACTIVE_FONTS);
+    }
+    return g_font_index;
+}
+
+std::string TrimFontFamilyToken(std::string value) {
+    std::size_t first = 0;
+    std::size_t last = value.size();
+    while(first < last && std::isspace(static_cast<unsigned char>(value[first]))) ++first;
+    while(last > first && std::isspace(static_cast<unsigned char>(value[last-1]))) --last;
+    value = value.substr(first,last-first);
+    if(value.size() >= 2 &&
+       ((value.front() == '"' && value.back() == '"') ||
+        (value.front() == '\'' && value.back() == '\''))) {
+        value = value.substr(1,value.size()-2);
+    }
+    return value;
+}
+
+// Walks a font-family list; calls visit(candidate) for each entry until it
+// returns true.
+template<typename Visit>
+void ForEachFontFamily(const std::string& name,Visit&& visit) {
     std::size_t cursor = 0;
     bool in_single_quote = false;
     bool in_double_quote = false;
@@ -946,32 +1006,123 @@ Font ResolveUIFont(const std::string& name) {
         const char character = index < name.size() ? name[index] : ',';
         if(character == '\'' && !in_double_quote) in_single_quote = !in_single_quote;
         else if(character == '"' && !in_single_quote) in_double_quote = !in_double_quote;
-
         if(character != ',' || in_single_quote || in_double_quote) continue;
 
-        std::string candidate = trim(name.substr(cursor,index-cursor));
+        std::string candidate = TrimFontFamilyToken(name.substr(cursor,index-cursor));
         cursor = index+1;
         if(candidate.empty()) continue;
+        if(visit(candidate)) return;
+    }
+}
 
-        if(CSS_UI_ACTIVE_FONTS != nullptr) {
-            auto found = CSS_UI_ACTIVE_FONTS->find(candidate);
-            if(found != CSS_UI_ACTIVE_FONTS->end() && found->second.texture.id != 0) {
-                return found->second;
-            }
-        }
-
-        std::string generic = candidate;
-        std::transform(generic.begin(),generic.end(),generic.begin(),[](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        if(generic == "default" || generic == "system-ui" ||
+bool IsGenericFontFamily(std::string generic) {
+    std::transform(generic.begin(),generic.end(),generic.begin(),[](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return generic == "default" || generic == "system-ui" ||
            generic == "sans-serif" || generic == "serif" ||
-           generic == "monospace") {
-            return GetFontDefault();
+           generic == "monospace";
+}
+
+} // namespace
+
+int ClampUIFontWeight(int weight) {
+    return std::clamp(weight,UI_FONT_WEIGHT_MIN,UI_FONT_WEIGHT_MAX);
+}
+
+std::string MakeUIFontKey(const std::string& family,int weight) {
+    weight = ClampUIFontWeight(weight);
+    if(weight == UI_FONT_WEIGHT_NORMAL) return family;
+    return family + UI_FONT_KEY_SEPARATOR + std::to_string(weight);
+}
+
+int PickUIFontWeight(const std::vector<int>& available,int desired) {
+    if(available.empty()) return desired;
+    desired = ClampUIFontWeight(desired);
+    if(std::binary_search(available.begin(),available.end(),desired)) return desired;
+
+    auto nearest_below = [&](int limit_exclusive) -> std::optional<int> {
+        std::optional<int> best;
+        for(int w : available) if(w < limit_exclusive) best = w; // ascending => last wins
+        return best;
+    };
+    auto nearest_above = [&](int limit_exclusive) -> std::optional<int> {
+        for(int w : available) if(w > limit_exclusive) return w;
+        return std::nullopt;
+    };
+
+    if(desired >= 400 && desired <= 500) {
+        // Prefer weights between the desired one and 500, then lighter, then heavier.
+        for(int w : available) if(w > desired && w <= 500) return w;
+        if(auto below = nearest_below(desired)) return *below;
+        if(auto above = nearest_above(500)) return *above;
+    }
+    else if(desired < 400) {
+        if(auto below = nearest_below(desired)) return *below;
+        if(auto above = nearest_above(desired)) return *above;
+    }
+    else {
+        if(auto above = nearest_above(desired)) return *above;
+        if(auto below = nearest_below(desired)) return *below;
+    }
+    return available.front();
+}
+
+std::vector<int> UIFontWeightsFor(
+    const std::unordered_map<std::string,Font>& fonts,
+    const std::string& family
+) {
+    UIFontFamilyIndex index;
+    BuildUIFontIndex(index,fonts);
+    auto found = index.families.find(family);
+    return found == index.families.end() ? std::vector<int>{} : found->second;
+}
+
+void SetUIFontRegistry(const std::unordered_map<std::string,Font>& fonts) {
+    CSS_UI_ACTIVE_FONTS = &fonts;
+}
+
+int ResolveUIFontWeight(const std::string& name,int weight) {
+    const UIFontFamilyIndex& index = ActiveUIFontIndex();
+    int result = -1;
+    ForEachFontFamily(name,[&](const std::string& candidate) {
+        auto found = index.families.find(candidate);
+        if(found != index.families.end() && !found->second.empty()) {
+            result = PickUIFontWeight(found->second,weight);
+            return true;
+        }
+        return IsGenericFontFamily(candidate);
+    });
+    return result;
+}
+
+Font ResolveUIFont(const std::string& name,int weight) {
+    if(CSS_UI_ACTIVE_FONTS == nullptr) return GetFontDefault();
+    const UIFontFamilyIndex& index = ActiveUIFontIndex();
+
+    Font resolved = GetFontDefault();
+    if(!g_ui_fallback_family.empty()) {
+        auto found = index.families.find(g_ui_fallback_family);
+        if(found != index.families.end() && !found->second.empty()) {
+            const int picked = PickUIFontWeight(found->second,weight);
+            auto font = CSS_UI_ACTIVE_FONTS->find(MakeUIFontKey(g_ui_fallback_family,picked));
+            if(font != CSS_UI_ACTIVE_FONTS->end()) resolved = font->second;
         }
     }
-
-    return GetFontDefault();
+    ForEachFontFamily(name,[&](const std::string& candidate) {
+        auto found = index.families.find(candidate);
+        if(found != index.families.end() && !found->second.empty()) {
+            const int picked = PickUIFontWeight(found->second,weight);
+            auto font = CSS_UI_ACTIVE_FONTS->find(MakeUIFontKey(candidate,picked));
+            if(font != CSS_UI_ACTIVE_FONTS->end() && font->second.texture.id != 0) {
+                resolved = font->second;
+                return true;
+            }
+        }
+        // A generic family ends the search with the built-in default font.
+        return IsGenericFontFamily(candidate);
+    });
+    return resolved;
 }
 
 std::vector<int> DefaultUICodepoints() {
@@ -997,20 +1148,27 @@ bool AddUIFont(
     const std::string& name,
     const std::string& path,
     int base_size,
-    const std::vector<int>& codepoints ) {
+    const std::vector<int>& codepoints,
+    int weight ) {
     if(name.empty() || path.empty()) return false;
+    if(weight < UI_FONT_WEIGHT_MIN || weight > UI_FONT_WEIGHT_MAX) {
+        TraceLog(LOG_WARNING,"RUI: font weight %d for '%s' is outside 1..1000; clamping",weight,name.c_str());
+        weight = ClampUIFontWeight(weight);
+    }
 
     std::vector<int> cps = codepoints.empty() ? DefaultUICodepoints() : codepoints;
     Font loaded = LoadFontEx(path.c_str(),base_size,cps.data(),static_cast<int>(cps.size()));
     if(loaded.texture.id == 0) return false;
 
-    auto existing = fonts.find(name);
+    const std::string key = MakeUIFontKey(name,weight);
+    auto existing = fonts.find(key);
     if(existing != fonts.end() && existing->second.texture.id != 0) {
         UnloadFont(existing->second);
     }
 
-    fonts[name] = loaded;
-    SetTextureFilter(fonts[name].texture,TEXTURE_FILTER_BILINEAR);
+    fonts[key] = loaded;
+    SetTextureFilter(fonts[key].texture,TEXTURE_FILTER_BILINEAR);
+    ++g_font_generation;
     SetUIFontRegistry(fonts);
     ClearTextMeasureCache();
     return true;
@@ -1083,6 +1241,7 @@ void UnloadUIFonts(std::unordered_map<std::string,Font>& fonts) {
         if(font.texture.id != 0) UnloadFont(font);
     }
     fonts.clear();
+    ++g_font_generation;
     if(CSS_UI_ACTIVE_FONTS == &fonts) CSS_UI_ACTIVE_FONTS = nullptr;
     ClearTextMeasureCache();
 }
@@ -1310,6 +1469,7 @@ std::size_t HashComputedStyle(const ComputedStyle& style) {
     HashOptional(seed,style.bottom_length,hash_length);
 
     HashCombine(seed,std::hash<std::string>{}(style.font));
+    HashCombine(seed,static_cast<std::size_t>(style.font_weight));
     HashCombine(seed,static_cast<std::size_t>(style.flex_direction));
     HashCombine(seed,static_cast<std::size_t>(style.flex_wrap));
     HashCombine(seed,static_cast<std::size_t>(style.justify_content));
